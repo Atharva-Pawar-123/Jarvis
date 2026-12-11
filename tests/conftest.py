@@ -56,11 +56,15 @@ def permission_engine():
 
 
 @pytest.fixture(autouse=True)
-def mock_network_calls(monkeypatch):
+def mock_network_calls(request, monkeypatch):
     """
     Globally mocks external HTTP / socket calls so unit tests run in offline/isolated environments
     without hanging or hitting WinError 10013.
+    Bypassed automatically for integration and hardware tests.
     """
+    if request.node.get_closest_marker("integration") or request.node.get_closest_marker("hardware"):
+        return
+
     from unittest.mock import MagicMock
     import requests
     

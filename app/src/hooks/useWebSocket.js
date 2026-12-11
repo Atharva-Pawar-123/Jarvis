@@ -19,11 +19,11 @@ export default function useWebSocket(sessionId) {
     addMessage,
   } = useJarvisStore()
 
-  const connect = () => {
+  const connect = async () => {
     if (!sessionId) return
     if (wsRef.current?.readyState === WebSocket.OPEN) return
 
-    // Inject local authentication token into WebSocket connection
+    // Read managed API key or local authentication token
     let token = ''
     try {
       token = localStorage.getItem('jarvis_auth_token') || ''
@@ -35,7 +35,45 @@ export default function useWebSocket(sessionId) {
       console.warn('[WS] Could not read auth token:', e)
     }
 
-    const wsUrl = `ws://localhost:8080/ws/${sessionId}${token ? `?token=${encodeURIComponent(token)}` : ''}`
+    let ticket = ''
+    if (!token) {
+      console.error('[WS] Connection failed: missing authentication token for ticket exchange.')
+      setConnected(false)
+      setJarvisState('error')
+      return
+    }
+
+    try {
+      const ticketRes = await fetch(
+        `http://localhost:8080/api/ws/ticket?session_id=${encodeURIComponent(sessionId)}`,
+        {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${token}` },
+        }
+      )
+      if (!ticketRes.ok) {
+        console.error(`[WS] Ticket exchange failed with HTTP ${ticketRes.status}; aborting WebSocket connection.`)
+        setConnected(false)
+        setJarvisState('error')
+        return
+      }
+      const data = await ticketRes.json()
+      ticket = data?.ticket || ''
+    } catch (e) {
+      console.error('[WS] Ticket exchange failed; aborting WebSocket connection:', e)
+      setConnected(false)
+      setJarvisState('error')
+      return
+    }
+
+    if (!ticket) {
+      console.error('[WS] Ticket exchange returned empty ticket; aborting WebSocket connection.')
+      setConnected(false)
+      setJarvisState('error')
+      return
+    }
+
+    const wsUrl = `ws://localhost:8080/ws/${sessionId}?ticket=${encodeURIComponent(ticket)}`
     const ws = new WebSocket(wsUrl)
     wsRef.current = ws
 

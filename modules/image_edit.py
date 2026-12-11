@@ -207,21 +207,38 @@ class ImageEditEngine:
             except Exception as e:
                 logger.warning(f"Failed to switch model checkpoint for img2img: {e}")
 
-        # Add multi-reference units (up to 5 reference images)
+        # Add multi-reference units (up to 5 reference images) routed by explicit role
+        role_model_patterns = {
+            "style": ("ip-adapter", "ip-adapter_sd15"),
+            "pose": ("openpose_full", "openpose"),
+            "depth": ("depth_midas", "depth"),
+            "canny": ("canny", "canny"),
+            "ip2p": ("none", "control_v11e_sd15_ip2p_fp16"),
+            "inpaint": ("inpaint_only", "control_v11p_sd15_inpaint_fp16"),
+        }
         if reference_images:
-            for idx, ref_img in enumerate(reference_images[:5]):
-                clean_ref = ref_img.split("base64,")[1] if "base64," in ref_img else ref_img
-                # If explicit ip2p checkpoint is selected, use ip2p; otherwise use standard ControlNet inpainting/reference model
-                if "ip2p" in str(model_checkpoint):
-                    ref_model = resolve_cn_model_name("control_v11e_sd15_ip2p_fp16")
+            for idx, ref_entry in enumerate(reference_images[:5]):
+                if isinstance(ref_entry, dict):
+                    raw_ref = ref_entry.get("image") or ref_entry.get("image_base64") or ""
+                    role = str(ref_entry.get("role") or "style").lower()
+                    weight = float(ref_entry.get("weight", 0.8))
                 else:
-                    ref_model = resolve_cn_model_name("control_v11p_sd15_inpaint_fp16")
+                    raw_ref = ref_entry
+                    role = "ip2p" if "ip2p" in str(model_checkpoint) else "style"
+                    weight = 0.8
+                if not raw_ref:
+                    continue
+                clean_ref = raw_ref.split("base64,")[1] if "base64," in raw_ref else raw_ref
+                ref_module, ref_pattern = role_model_patterns.get(
+                    role, role_model_patterns["style"]
+                )
+                ref_model = resolve_cn_model_name(ref_pattern)
                 controlnet_units.append({
                     "enabled": True,
                     "input_image": clean_ref,
-                    "module": "none",
+                    "module": ref_module,
                     "model": ref_model,
-                    "weight": 0.8,
+                    "weight": weight,
                     "processor_res": 512,
                     "threshold_a": 64,
                     "threshold_b": 64,
@@ -303,15 +320,34 @@ class ImageEditEngine:
         self,
         image_b64: str,
         module: str = "seg_ofade20k",
-        resolution: int = 512
+        resolution: int = 512,
+        mask_mode: str = "foreground",
+        target_class: Optional[str] = None,
     ) -> Optional[bytes]:
         """
-        Runs neural object/scene semantic segmentation using Forge's local ControlNet preprocessors.
-        If ControlNet is unavailable or offline, seamlessly falls back to OpenCV GrabCut
-        for reliable subject segmentation mask extraction.
+        Runs neural object/scene semantic segmentation using Forge's local ControlNet preprocessors,
+        supporting user-selectable mask modes ('foreground', 'background', 'subject', 'raw')
+        and optional class-aware filtering. Falls back to OpenCV GrabCut when ControlNet is offline.
         """
         if "base64," in image_b64:
             image_b64 = image_b64.split("base64,")[1]
+
+        def _postprocess_mask(raw_mask_bytes: bytes) -> bytes:
+            if mask_mode == "raw" and not target_class:
+                return raw_mask_bytes
+            import numpy as np
+            seg_img = Image.open(io.BytesIO(raw_mask_bytes)).convert("L")
+            arr = np.array(seg_img)
+            if target_class and str(target_class).isdigit():
+                cls_val = int(target_class)
+                binary = np.where(np.abs(arr.astype(int) - cls_val) <= 8, 255, 0).astype(np.uint8)
+            elif mask_mode == "background":
+                binary = np.where(arr <= 20, 255, 0).astype(np.uint8)
+            else:
+                binary = np.where(arr > 20, 255, 0).astype(np.uint8)
+            out = io.BytesIO()
+            Image.fromarray(binary).save(out, format="PNG")
+            return out.getvalue()
 
         # 1. Attempt Forge ControlNet detection if online
         try:
@@ -332,7 +368,7 @@ class ImageEditEngine:
                 data = res.json()
                 images = data.get("images", [])
                 if images:
-                    return base64.b64decode(images[0])
+                    return _postprocess_mask(base64.b64decode(images[0]))
         except Exception as e:
             logger.info(f"ControlNet /controlnet/detect unavailable ({e}), using OpenCV GrabCut fallback for magic wand.")
 
@@ -354,7 +390,11 @@ class ImageEditEngine:
             rect = (margin_x, margin_y, w - 2 * margin_x, h - 2 * margin_y)
 
             cv2.grabCut(cv_img, mask, rect, bgd_model, fgd_model, 5, cv2.GC_INIT_WITH_RECT)
-            mask_out = np.where((mask == cv2.GC_FGD) | (mask == cv2.GC_PR_FGD), 255, 0).astype(np.uint8)
+            is_fg = (mask == cv2.GC_FGD) | (mask == cv2.GC_PR_FGD)
+            if mask_mode == "background":
+                mask_out = np.where(~is_fg, 255, 0).astype(np.uint8)
+            else:
+                mask_out = np.where(is_fg, 255, 0).astype(np.uint8)
 
             mask_pil = Image.fromarray(mask_out)
             out_buf = io.BytesIO()

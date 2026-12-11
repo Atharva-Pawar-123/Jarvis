@@ -142,6 +142,12 @@ async def auth_middleware(request: Request, call_next):
             # 1. Check local session token
             if token == LOCAL_AUTH_TOKEN:
                 is_authenticated = True
+                request.state.caller_identity = {
+                    "auth_type": "local_token",
+                    "key_id": "local",
+                    "name": "local_admin",
+                    "permissions": ["admin", "chat", "tools", "media"],
+                }
             else:
                 # 2. Check managed API keys in runtime APIKeyManager
                 rt: JarvisRuntime = getattr(request.app.state, "jarvis", None)
@@ -150,6 +156,21 @@ async def auth_middleware(request: Request, call_next):
                     if key_data:
                         is_authenticated = True
                         request.state.api_key = key_data
+                        perms = key_data.get("permissions")
+                        if isinstance(perms, str):
+                            import json as _json
+                            try:
+                                perms = _json.loads(perms)
+                            except Exception:
+                                perms = []
+                        elif not isinstance(perms, list):
+                            perms = []
+                        request.state.caller_identity = {
+                            "auth_type": "api_key",
+                            "key_id": key_data.get("key_id"),
+                            "name": key_data.get("name"),
+                            "permissions": perms,
+                        }
 
         if not is_authenticated:
             from fastapi.responses import JSONResponse
@@ -199,11 +220,15 @@ class ImageGenRequest(BaseModel):
     height: Optional[int] = 512
     enhance_prompt: Optional[bool] = True
     session_id: Optional[str] = None
+    batch_size: int = 1
+    priority: int = 0
+    content_mode: Optional[str] = None
 
 class ImageEditRequest(BaseModel):
     init_image: str  # base64 data url or raw base64
     prompt: str
     mask_image: Optional[str] = None
+    mask_asset_id: Optional[int] = None
     negative_prompt: Optional[str] = ""
     model: Optional[str] = "auto"
     denoising_strength: Optional[float] = 0.65
@@ -211,7 +236,10 @@ class ImageEditRequest(BaseModel):
     cfg_scale: Optional[float] = 7.0
     session_id: Optional[str] = None
     parent_asset_id: Optional[int] = None
-    reference_images: Optional[List[str]] = None
+    reference_images: Optional[List[Any]] = None
+    reference_asset_ids: Optional[List[int]] = None
+    priority: int = 0
+    content_mode: Optional[str] = None
 
 class VisualSessionCreateRequest(BaseModel):
     session_id: Optional[str] = None
@@ -447,7 +475,7 @@ async def submit_approval_decision(req: ApprovalDecisionRequest, rt: JarvisRunti
 
 # ── Chat (Main Endpoint) ─────────────────────────────────────────────
 @app.post("/api/message", dependencies=[Depends(require_scope("chat"))])
-async def send_message(req: MessageRequest, rt: JarvisRuntime = Depends(get_runtime)):
+async def send_message(req: MessageRequest, request: Request, rt: JarvisRuntime = Depends(get_runtime)):
     start_t = time.time()
     sid = req.session_id
     rt.session_db.create_session(sid)
@@ -493,11 +521,16 @@ async def send_message(req: MessageRequest, rt: JarvisRuntime = Depends(get_runt
                 else:
                     await rt.manager.send_to_session(sid, {"type": "agent_step", "step": str(event)})
 
+            caller_identity = getattr(request.state, "caller_identity", None)
+            granted_scopes = caller_identity.get("permissions") if isinstance(caller_identity, dict) else None
+
             response_text = await rt.orchestrator.execute_task(
                 query=req.content,
                 conversation_history=history,
                 session_id=sid,
-                step_callback=_forward_agent_step
+                step_callback=_forward_agent_step,
+                caller_identity=caller_identity,
+                granted_scopes=granted_scopes,
             )
         else:
             messages = _build_messages(rt.session_db, sid, req.content, ctx)
@@ -735,7 +768,7 @@ async def delete_procedural_memory(key: str, rt: JarvisRuntime = Depends(get_run
 
 
 # ── Image Generation Endpoints ───────────────────────────────────────
-@app.get("/api/image/models")
+@app.get("/api/image/models", dependencies=[Depends(require_scope("media"))])
 async def list_image_models(mode: Optional[str] = None):
     """
     List 100% locally hosted image models from SD WebUI Forge.
@@ -886,6 +919,10 @@ async def list_image_models(mode: Optional[str] = None):
             "default_dim": 512,
         })
 
+    from modules.image_gen import get_checkpoint_metadata
+    for m in models:
+        m.update(get_checkpoint_metadata(m.get("id", "")))
+
     # Filter based on requested mode:
     if mode == "generate":
         filtered = [m for m in models if not m.get("is_edit_model", False)]
@@ -898,10 +935,48 @@ async def list_image_models(mode: Optional[str] = None):
     return {"models": models}
 
 
+def _resolve_session_content_mode(rt: JarvisRuntime, session_id: Optional[str], requested_mode: Optional[str]) -> str:
+    mode = (requested_mode or "").strip().lower()
+    if not mode and session_id and rt.image_studio_db:
+        try:
+            sess = rt.image_studio_db.get_session(session_id)
+            if sess and sess.get("workspace_state"):
+                import json as _json
+                ws = _json.loads(sess["workspace_state"])
+                if isinstance(ws, dict) and ws.get("content_mode"):
+                    mode = str(ws["content_mode"]).strip().lower()
+        except Exception:
+            pass
+    if mode not in ("sfw", "mature"):
+        mode = "sfw"
+    if requested_mode and session_id and rt.image_studio_db:
+        try:
+            rt.image_studio_db.update_session_workspace_state(session_id, {"content_mode": mode})
+        except Exception:
+            pass
+    return mode
+
+
 @app.post("/api/image/generate", dependencies=[Depends(require_scope("media"))])
 async def generate_image_api(req: ImageGenRequest, rt: JarvisRuntime = Depends(get_runtime)):
     if not rt.image_gen:
         raise HTTPException(500, "Image generation engine not initialized.")
+
+    from modules.image_gen import (
+        evaluate_image_content_policy,
+        get_checkpoint_metadata,
+        check_disk_space_for_bytes,
+    )
+
+    content_mode = _resolve_session_content_mode(rt, req.session_id, req.content_mode)
+    allowed, reason, code = evaluate_image_content_policy(
+        req.prompt, req.negative_prompt or "", content_mode=content_mode
+    )
+    if not allowed:
+        raise HTTPException(
+            status_code=422,
+            detail={"message": reason, "code": code, "content_mode": content_mode},
+        )
 
     working_prompt = req.prompt
     enhanced_prompt = req.prompt
@@ -925,73 +1000,95 @@ async def generate_image_api(req: ImageGenRequest, rt: JarvisRuntime = Depends(g
     width = req.width or (1024 if is_flux else 512)
     height = req.height or (1024 if is_flux else 512)
 
-    # GPU VRAM Coordination: hold exclusive lease for entire inference duration
-    async with rt.gpu_scheduler.acquire_gpu_lease("forge"):
-        img_bytes = await asyncio.to_thread(
+    batch_count = max(1, int(req.batch_size or 1))
+    disclosures = get_checkpoint_metadata(model_choice)
+    source = f"Local GPU ({checkpoint_title or 'DreamShaper 8'})"
+    results = []
+
+    for idx in range(batch_count):
+        item_prompt = working_prompt if batch_count == 1 else f"{working_prompt}, variation {idx + 1}"
+        job_id, img_bytes = await rt.gpu_scheduler.submit_media_job_tracked(
+            "image_generate",
+            {"prompt": item_prompt[:120], "model": checkpoint_title or model_choice, "batch_index": idx + 1, "batch_size": batch_count},
             rt.image_gen._generate_local,
-            working_prompt,
+            item_prompt,
             req.negative_prompt or "",
             steps,
             width,
             height,
             cfg,
             "Euler" if is_flux else "Euler a",
-            checkpoint_title
+            checkpoint_title,
+            priority=int(req.priority or 0),
         )
 
-    if not img_bytes:
-        raise HTTPException(
-            503,
-            "Local Stable Diffusion Forge engine is currently offline or loading. "
-            "Please ensure Forge is running on port 7860."
-        )
-
-    source = f"Local GPU ({checkpoint_title or 'DreamShaper 8'})"
-
-    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
-    filename = f"gen_{timestamp}.png"
-    filepath = rt.image_gen.save_dir / filename
-    try:
-        with open(filepath, "wb") as f:
-            f.write(img_bytes)
-    except Exception as e:
-        logger.warning(f"Failed to save generated image to disk: {e}")
-
-    img_b64 = base64.b64encode(img_bytes).decode("utf-8")
-
-    # Index into visual assets database if active
-    asset_id = None
-    if rt.image_studio_db:
-        try:
-            asset = rt.image_studio_db.add_asset(
-                asset_type="generated",
-                filepath=str(filepath),
-                session_id=req.session_id,
-                prompt=req.prompt,
-                negative_prompt=req.negative_prompt or "",
-                model=model_choice,
-                width=width,
-                height=height,
-                aspect_ratio=f"{width}:{height}"
+        if not img_bytes:
+            raise HTTPException(
+                503,
+                "Local Stable Diffusion Forge engine is currently offline or loading. "
+                "Please ensure Forge is running on port 7860."
             )
-            asset_id = asset.get("id")
-        except Exception as e:
-            logger.warning(f"Failed to record generated image in studio db: {e}")
 
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+        filename = f"gen_{timestamp}.png"
+        filepath = rt.image_gen.save_dir / filename
+        try:
+            check_disk_space_for_bytes(rt.image_gen.save_dir, len(img_bytes))
+            with open(filepath, "wb") as f:
+                f.write(img_bytes)
+        except OSError as e:
+            raise HTTPException(
+                status_code=507,
+                detail=f"Storage error while saving generated image (existing assets preserved): {e}",
+            )
+
+        img_b64 = base64.b64encode(img_bytes).decode("utf-8")
+
+        asset_id = None
+        if rt.image_studio_db:
+            try:
+                asset = rt.image_studio_db.add_asset(
+                    asset_type="generated",
+                    filepath=str(filepath),
+                    session_id=req.session_id,
+                    prompt=req.prompt,
+                    negative_prompt=req.negative_prompt or "",
+                    model=model_choice,
+                    width=width,
+                    height=height,
+                    aspect_ratio=f"{width}:{height}"
+                )
+                asset_id = asset.get("id")
+            except Exception as e:
+                logger.warning(f"Failed to record generated image in studio db: {e}")
+
+        results.append({
+            "id": asset_id,
+            "job_id": job_id,
+            "image_base64": img_b64,
+            "filepath": str(filepath),
+        })
+
+    first = results[0]
     return {
-        "id": asset_id,
-        "image_base64": img_b64,
+        "id": first["id"],
+        "job_id": first["job_id"],
+        "image_base64": first["image_base64"],
+        "images": results,
+        "batch_size": batch_count,
         "source": source,
-        "filepath": str(filepath),
+        "filepath": first["filepath"],
         "prompt": req.prompt,
-        "enhanced_prompt": enhanced_prompt
+        "enhanced_prompt": enhanced_prompt,
+        "content_mode": content_mode,
+        "disclosures": disclosures,
     }
 
 
 # ── Image Studio Pro Endpoints (Upload, Edit, Sessions, Library) ───────
 from fastapi import UploadFile, File, Form
 
-@app.post("/api/image/upload")
+@app.post("/api/image/upload", dependencies=[Depends(require_scope("media"))])
 async def upload_image_api(
     file: UploadFile = File(...),
     session_id: Optional[str] = Form(None),
@@ -1037,24 +1134,66 @@ async def edit_image_api(req: ImageEditRequest, rt: JarvisRuntime = Depends(get_
     if not req.init_image or not req.prompt:
         raise HTTPException(400, "Both init_image and edit prompt are required.")
 
+    from modules.image_gen import (
+        evaluate_image_content_policy,
+        get_checkpoint_metadata,
+        check_disk_space_for_bytes,
+    )
+
+    content_mode = _resolve_session_content_mode(rt, req.session_id, req.content_mode)
+    allowed, reason, code = evaluate_image_content_policy(
+        req.prompt, req.negative_prompt or "", content_mode=content_mode
+    )
+    if not allowed:
+        raise HTTPException(
+            status_code=422,
+            detail={"message": reason, "code": code, "content_mode": content_mode},
+        )
+
+    def _load_asset_b64(aid: int) -> Optional[str]:
+        with rt.image_studio_db._get_connection() as conn:
+            row = conn.execute("SELECT filepath FROM visual_assets WHERE id = ?", (aid,)).fetchone()
+            if row and row["filepath"] and os.path.exists(row["filepath"]):
+                with open(row["filepath"], "rb") as f:
+                    return base64.b64encode(f.read()).decode("utf-8")
+        return None
+
+    resolved_mask = req.mask_image
+    if not resolved_mask and req.mask_asset_id:
+        resolved_mask = _load_asset_b64(req.mask_asset_id)
+
+    resolved_refs = list(req.reference_images or [])
+    if req.reference_asset_ids:
+        for ref_id in req.reference_asset_ids:
+            if isinstance(ref_id, dict):
+                b64_ref = _load_asset_b64(int(ref_id["id"]))
+                if b64_ref:
+                    resolved_refs.append({**ref_id, "image": b64_ref})
+            else:
+                b64_ref = _load_asset_b64(int(ref_id))
+                if b64_ref:
+                    resolved_refs.append(b64_ref)
+
     # Forward model spec (whether local: or controlnet:) directly to edit engine
     model_choice = req.model or "local"
 
-    # GPU VRAM Coordination: hold exclusive lease for entire img2img inference
-    async with rt.gpu_scheduler.acquire_gpu_lease("forge"):
-        edited_bytes = await asyncio.to_thread(
-            rt.image_edit.edit_image,
-            req.init_image,
-            req.prompt,
-            req.mask_image,
-            req.negative_prompt or "",
-            req.denoising_strength or 0.65,
-            req.steps or 20,
-            req.cfg_scale or 7.0,
-            "Euler a",
-            model_choice,
-            req.reference_images
-        )
+    # GPU VRAM Coordination: route through unified queue -> acquire -> execute -> release -> report
+    edited_bytes = await rt.gpu_scheduler.submit_media_job(
+        "image_edit",
+        {"prompt": req.prompt[:120], "model": model_choice},
+        rt.image_edit.edit_image,
+        req.init_image,
+        req.prompt,
+        resolved_mask,
+        req.negative_prompt or "",
+        req.denoising_strength or 0.65,
+        req.steps or 20,
+        req.cfg_scale or 7.0,
+        "Euler a",
+        model_choice,
+        resolved_refs or None,
+        priority=int(req.priority or 0),
+    )
 
     if not edited_bytes:
         raise HTTPException(
@@ -1066,10 +1205,14 @@ async def edit_image_api(req: ImageEditRequest, rt: JarvisRuntime = Depends(get_
     filename = f"edit_{timestamp}.png"
     filepath = rt.image_edit.save_dir / filename
     try:
+        check_disk_space_for_bytes(rt.image_edit.save_dir, len(edited_bytes))
         with open(filepath, "wb") as f:
             f.write(edited_bytes)
-    except Exception as e:
-        logger.warning(f"Failed to save edited image: {e}")
+    except OSError as e:
+        raise HTTPException(
+            status_code=507,
+            detail=f"Storage error while saving edited image (existing assets preserved): {e}",
+        )
 
     b64_str = base64.b64encode(edited_bytes).decode("utf-8")
 
@@ -1089,11 +1232,13 @@ async def edit_image_api(req: ImageEditRequest, rt: JarvisRuntime = Depends(get_
         "filepath": str(filepath),
         "prompt": req.prompt,
         "source": "Local SD Forge (img2img/inpaint)",
-        "parent_asset_id": req.parent_asset_id
+        "parent_asset_id": req.parent_asset_id,
+        "content_mode": content_mode,
+        "disclosures": get_checkpoint_metadata(model_choice),
     }
 
 
-@app.get("/api/media/asset/{asset_id}")
+@app.get("/api/media/asset/{asset_id}", dependencies=[Depends(require_scope("media"))])
 async def get_media_asset(asset_id: int, rt: JarvisRuntime = Depends(get_runtime)):
     """Serves a persistent media asset from storage by its SQLite asset ID."""
     if not rt.image_studio_db:
@@ -1114,14 +1259,14 @@ async def get_media_asset(asset_id: int, rt: JarvisRuntime = Depends(get_runtime
         return FileResponse(path=str(fp), media_type=media_type)
 
 
-@app.get("/api/image/sessions")
+@app.get("/api/image/sessions", dependencies=[Depends(require_scope("media"))])
 async def list_visual_sessions(limit: int = 50, rt: JarvisRuntime = Depends(get_runtime)):
     if not rt.image_studio_db:
         return {"sessions": []}
     return {"sessions": rt.image_studio_db.list_sessions(limit=limit)}
 
 
-@app.post("/api/image/sessions/new")
+@app.post("/api/image/sessions/new", dependencies=[Depends(require_scope("media"))])
 async def create_visual_session(req: VisualSessionCreateRequest, rt: JarvisRuntime = Depends(get_runtime)):
     if not rt.image_studio_db:
         raise HTTPException(500, "Studio DB not active")
@@ -1131,7 +1276,7 @@ async def create_visual_session(req: VisualSessionCreateRequest, rt: JarvisRunti
     return sess
 
 
-@app.get("/api/image/sessions/{session_id}")
+@app.get("/api/image/sessions/{session_id}", dependencies=[Depends(require_scope("media"))])
 async def get_visual_session(session_id: str, rt: JarvisRuntime = Depends(get_runtime)):
     if not rt.image_studio_db:
         raise HTTPException(500, "Studio DB not active")
@@ -1155,7 +1300,7 @@ async def get_visual_session(session_id: str, rt: JarvisRuntime = Depends(get_ru
     return sess
 
 
-@app.delete("/api/image/sessions/{session_id}")
+@app.delete("/api/image/sessions/{session_id}", dependencies=[Depends(require_scope("media"))])
 async def delete_visual_session(session_id: str, rt: JarvisRuntime = Depends(get_runtime)):
     if not rt.image_studio_db:
         raise HTTPException(500, "Studio DB not active")
@@ -1163,7 +1308,7 @@ async def delete_visual_session(session_id: str, rt: JarvisRuntime = Depends(get
     return {"status": "deleted", "session_id": session_id}
 
 
-@app.patch("/api/image/sessions/{session_id}/state")
+@app.patch("/api/image/sessions/{session_id}/state", dependencies=[Depends(require_scope("media"))])
 async def update_session_state(
     session_id: str,
     payload: Dict[str, Any] = Body(...),
@@ -1192,14 +1337,15 @@ async def upscale_image_api(
     session_id = payload.get("session_id")
     parent_asset_id = payload.get("parent_asset_id")
 
-    # GPU VRAM Coordination: hold exclusive lease for entire upscale inference
-    async with rt.gpu_scheduler.acquire_gpu_lease("forge"):
-        upscaled_bytes = await asyncio.to_thread(
-            rt.image_edit.upscale_image,
-            image_b64,
-            upscaler_name,
-            scale
-        )
+    # GPU VRAM Coordination: route through unified queue -> acquire -> execute -> release -> report
+    upscaled_bytes = await rt.gpu_scheduler.submit_media_job(
+        "upscale",
+        {"upscaler": upscaler_name, "scale": scale},
+        rt.image_edit.upscale_image,
+        image_b64,
+        upscaler_name,
+        scale,
+    )
 
     if not upscaled_bytes:
         raise HTTPException(503, "Local hardware upscaling failed or SD Forge is offline.")
@@ -1233,7 +1379,7 @@ async def upscale_image_api(
     }
 
 
-@app.post("/api/image/segment")
+@app.post("/api/image/segment", dependencies=[Depends(require_scope("media"))])
 async def segment_image_api(
     payload: Dict[str, Any] = Body(...),
     rt: JarvisRuntime = Depends(get_runtime)
@@ -1247,15 +1393,20 @@ async def segment_image_api(
 
     module = payload.get("module", "seg_ofade20k")
     resolution = int(payload.get("resolution", 512))
+    mask_mode = payload.get("mask_mode", "foreground")
+    target_class = payload.get("target_class")
 
-    # GPU VRAM Coordination: hold exclusive lease for entire segmentation inference
-    async with rt.gpu_scheduler.acquire_gpu_lease("forge"):
-        mask_bytes = await asyncio.to_thread(
-            rt.image_edit.segment_image,
-            image_b64,
-            module,
-            resolution
-        )
+    # GPU VRAM Coordination: route through unified queue -> acquire -> execute -> release -> report
+    mask_bytes = await rt.gpu_scheduler.submit_media_job(
+        "segment",
+        {"module": module, "resolution": resolution, "mask_mode": mask_mode},
+        rt.image_edit.segment_image,
+        image_b64,
+        module,
+        resolution,
+        mask_mode,
+        target_class,
+    )
 
     if not mask_bytes:
         raise HTTPException(503, "Neural segmentation failed or SD Forge is offline.")
@@ -1267,7 +1418,7 @@ async def segment_image_api(
     }
 
 
-@app.post("/api/image/remove-bg")
+@app.post("/api/image/remove-bg", dependencies=[Depends(require_scope("media"))])
 async def remove_background_api(
     payload: Dict[str, Any] = Body(...),
     rt: JarvisRuntime = Depends(get_runtime)
@@ -1282,12 +1433,13 @@ async def remove_background_api(
     session_id = payload.get("session_id")
     parent_asset_id = payload.get("parent_asset_id")
 
-    # GPU VRAM Coordination: hold exclusive lease for background removal
-    async with rt.gpu_scheduler.acquire_gpu_lease("forge"):
-        rgba_bytes = await asyncio.to_thread(
-            rt.image_edit.remove_background,
-            image_b64
-        )
+    # GPU VRAM Coordination: route through unified queue -> acquire -> execute -> release -> report
+    rgba_bytes = await rt.gpu_scheduler.submit_media_job(
+        "remove_bg",
+        {},
+        rt.image_edit.remove_background,
+        image_b64,
+    )
 
     if not rgba_bytes:
         raise HTTPException(500, "Background removal processing failed.")
@@ -1321,7 +1473,7 @@ async def remove_background_api(
     }
 
 
-@app.post("/api/image/replace-bg")
+@app.post("/api/image/replace-bg", dependencies=[Depends(require_scope("media"))])
 async def replace_background_api(
     payload: Dict[str, Any] = Body(...),
     rt: JarvisRuntime = Depends(get_runtime)
@@ -1347,17 +1499,18 @@ async def replace_background_api(
     except Exception as e:
         logger.warning(f"Failed to park system monitor/Ollama for replace-bg: {e}")
 
-    # GPU VRAM Coordination: hold exclusive lease for background replacement
-    async with rt.gpu_scheduler.acquire_gpu_lease("forge"):
-        result_bytes = await asyncio.to_thread(
-            rt.image_edit.replace_background,
-            image_b64,
-            prompt,
-            negative_prompt,
-            denoising_strength,
-            steps,
-            cfg_scale
-        )
+    # GPU VRAM Coordination: route through unified queue -> acquire -> execute -> release -> report
+    result_bytes = await rt.gpu_scheduler.submit_media_job(
+        "replace_bg",
+        {"prompt": prompt[:120]},
+        rt.image_edit.replace_background,
+        image_b64,
+        prompt,
+        negative_prompt,
+        denoising_strength,
+        steps,
+        cfg_scale,
+    )
 
     if not result_bytes:
         raise HTTPException(500, "Background replacement generation failed.")
@@ -1391,7 +1544,7 @@ async def replace_background_api(
     }
 
 
-@app.post("/api/image/outpaint")
+@app.post("/api/image/outpaint", dependencies=[Depends(require_scope("media"))])
 async def outpaint_image_api(
     payload: Dict[str, Any] = Body(...),
     rt: JarvisRuntime = Depends(get_runtime)
@@ -1418,18 +1571,19 @@ async def outpaint_image_api(
     except Exception as e:
         logger.warning(f"Failed to park system monitor/Ollama for outpainting: {e}")
 
-    # GPU VRAM Coordination: hold exclusive lease for outpainting
-    async with rt.gpu_scheduler.acquire_gpu_lease("forge"):
-        result_bytes = await asyncio.to_thread(
-            rt.image_edit.outpaint_image,
-            image_b64,
-            prompt,
-            target_ratio,
-            negative_prompt,
-            denoising_strength,
-            steps,
-            cfg_scale
-        )
+    # GPU VRAM Coordination: route through unified queue -> acquire -> execute -> release -> report
+    result_bytes = await rt.gpu_scheduler.submit_media_job(
+        "outpaint",
+        {"prompt": prompt[:120], "target_ratio": target_ratio},
+        rt.image_edit.outpaint_image,
+        image_b64,
+        prompt,
+        target_ratio,
+        negative_prompt,
+        denoising_strength,
+        steps,
+        cfg_scale,
+    )
 
     if not result_bytes:
         raise HTTPException(500, "Outpainting generation failed.")
@@ -1481,6 +1635,33 @@ async def get_media_job_status(job_id: str, rt: JarvisRuntime = Depends(get_runt
     return status
 
 
+@app.post("/api/gpu/queue/{job_id}/cancel", dependencies=[Depends(require_scope("media"))])
+async def cancel_media_job(job_id: str, rt: JarvisRuntime = Depends(get_runtime)):
+    if not rt.gpu_scheduler:
+        raise HTTPException(500, "GPU scheduler not initialized.")
+    if not rt.gpu_scheduler.cancel_job(job_id):
+        raise HTTPException(404, "Media job not found or already finished.")
+    return {"job_id": job_id, "status": "cancelled"}
+
+
+@app.post("/api/gpu/queue/{job_id}/pause", dependencies=[Depends(require_scope("media"))])
+async def pause_media_job(job_id: str, rt: JarvisRuntime = Depends(get_runtime)):
+    if not rt.gpu_scheduler:
+        raise HTTPException(500, "GPU scheduler not initialized.")
+    if not rt.gpu_scheduler.pause_job(job_id):
+        raise HTTPException(404, "Media job not found or not in queued state.")
+    return {"job_id": job_id, "status": "paused"}
+
+
+@app.post("/api/gpu/queue/{job_id}/resume", dependencies=[Depends(require_scope("media"))])
+async def resume_media_job(job_id: str, rt: JarvisRuntime = Depends(get_runtime)):
+    if not rt.gpu_scheduler:
+        raise HTTPException(500, "GPU scheduler not initialized.")
+    if not rt.gpu_scheduler.resume_job(job_id):
+        raise HTTPException(404, "Media job not found or not in paused state.")
+    return {"job_id": job_id, "status": "queued"}
+
+
 # ── Imagine Video Studio Endpoints (V3 Motion Synthesis) ───────────────
 @app.post("/api/video/generate", dependencies=[Depends(require_scope("media"))])
 async def generate_motion_video_api(
@@ -1497,40 +1678,43 @@ async def generate_motion_video_api(
     motion_type = payload.get("motion_type", "zoom_in")
     duration = float(payload.get("duration", 2.0))
     fps = int(payload.get("fps", 16))
+    output_format = str(payload.get("output_format", "mp4")).strip().lower()
     session_id = payload.get("session_id")
     parent_asset_id = payload.get("parent_asset_id")
 
-    # Route video synthesis through GPU scheduler media queue
+    if output_format not in ("mp4", "webm", "gif"):
+        raise HTTPException(400, f"Unsupported output_format '{output_format}'. Expected mp4, webm, or gif.")
+
+    # Route video synthesis through GPU scheduler media queue (single job registration)
     job_metadata = {
         "motion_type": motion_type,
         "duration": duration,
-        "fps": fps
+        "fps": fps,
+        "output_format": output_format,
+        "studio_mode": "Motion Effects Studio",
     }
-    job_id = rt.gpu_scheduler.register_media_job("video_synthesis", job_metadata)
-    rt.gpu_scheduler.update_job_status(job_id, "running", progress=0.2)
 
     try:
-        video_bytes, vid_filepath = await rt.gpu_scheduler.submit_media_job(
+        job_id, (video_bytes, vid_filepath) = await rt.gpu_scheduler.submit_media_job_tracked(
             "video_synthesis",
             job_metadata,
             rt.video_studio.generate_motion_video,
             image_b64,
             motion_type,
             duration,
-            fps
+            fps,
+            output_format,
         )
     except Exception as e:
-        rt.gpu_scheduler.update_job_status(job_id, "failed", error=str(e))
         raise HTTPException(500, f"Video generation failed: {e}")
 
     if not video_bytes or not vid_filepath:
         rt.gpu_scheduler.update_job_status(job_id, "failed", error="Synthesis returned empty buffer")
         raise HTTPException(500, "Failed to synthesize motion video.")
 
-    rt.gpu_scheduler.update_job_status(job_id, "completed", progress=1.0)
-
     b64_video = base64.b64encode(video_bytes).decode("utf-8")
-    data_uri = f"data:video/mp4;base64,{b64_video}"
+    mime_type = "image/gif" if output_format == "gif" else f"video/{output_format}"
+    data_uri = f"data:{mime_type};base64,{b64_video}"
 
     # Also register in Studio DB as a distinct 'video' asset type with exact path
     asset_id = None
@@ -1539,26 +1723,32 @@ async def generate_motion_video_api(
             asset_type="video",
             filepath=vid_filepath,
             session_id=session_id,
-            prompt=f"Motion Video ({motion_type}, {duration}s)",
-            model="video:motion_synthesizer",
+            prompt=f"Motion Effects ({motion_type}, {duration}s, {output_format})",
+            model="motion_effects:opencv",
             parent_asset_id=parent_asset_id
         )
         asset_id = asset["id"]
 
+    media_url = f"/api/media/asset/{asset_id}" if asset_id is not None else None
     return {
         "id": asset_id,
         "job_id": job_id,
+        "asset_url": media_url,
+        "media_url": media_url,
         "video_base64": b64_video,
         "video_uri": data_uri,
         "filepath": vid_filepath,
         "motion_type": motion_type,
         "duration": duration,
         "fps": fps,
-        "source": "Local Imagine Video Engine"
+        "output_format": output_format,
+        "studio_mode": "Motion Effects Studio",
+        "metadata": getattr(rt.video_studio, "last_metadata", {}),
+        "source": "Local Motion Effects Studio",
     }
 
 
-@app.get("/api/image/library")
+@app.get("/api/image/library", dependencies=[Depends(require_scope("media"))])
 async def get_image_library(
     type: Optional[str] = "all",
     favorite: bool = False,
@@ -1592,7 +1782,7 @@ async def get_image_library(
     return {"assets": assets}
 
 
-@app.post("/api/image/library/{asset_id}/favorite")
+@app.post("/api/image/library/{asset_id}/favorite", dependencies=[Depends(require_scope("media"))])
 async def toggle_library_favorite(asset_id: int, rt: JarvisRuntime = Depends(get_runtime)):
     if not rt.image_studio_db:
         raise HTTPException(500, "Studio DB not active")
@@ -1600,7 +1790,7 @@ async def toggle_library_favorite(asset_id: int, rt: JarvisRuntime = Depends(get
     return {"id": asset_id, "is_favorite": is_fav}
 
 
-@app.delete("/api/image/library/{asset_id}")
+@app.delete("/api/image/library/{asset_id}", dependencies=[Depends(require_scope("media"))])
 async def delete_library_asset(asset_id: int, rt: JarvisRuntime = Depends(get_runtime)):
     if not rt.image_studio_db:
         raise HTTPException(500, "Studio DB not active")
@@ -1737,12 +1927,12 @@ async def create_api_key(req: APIKeyCreateRequest, rt: JarvisRuntime = Depends(g
     return rt.key_mgr.create_key(req.name, req.permissions, req.rate_limit)
 
 
-@app.get("/api/keys")
+@app.get("/api/keys", dependencies=[Depends(require_scope("admin"))])
 async def list_api_keys(rt: JarvisRuntime = Depends(get_runtime)):
     return rt.key_mgr.list_keys()
 
 
-@app.delete("/api/keys/{key_id}")
+@app.delete("/api/keys/{key_id}", dependencies=[Depends(require_scope("admin"))])
 async def revoke_api_key(key_id: str, rt: JarvisRuntime = Depends(get_runtime)):
     ok = rt.key_mgr.revoke_key(key_id)
     if not ok:
@@ -1750,12 +1940,29 @@ async def revoke_api_key(key_id: str, rt: JarvisRuntime = Depends(get_runtime)):
     return {"revoked": key_id}
 
 
-@app.post("/api/keys/{key_id}/rotate")
+@app.post("/api/keys/{key_id}/rotate", dependencies=[Depends(require_scope("admin"))])
 async def rotate_api_key(key_id: str, rt: JarvisRuntime = Depends(get_runtime)):
     result = rt.key_mgr.rotate_key(key_id)
     if not result:
         raise HTTPException(404, "Key not found")
     return result
+
+
+@app.post("/api/ws/ticket", dependencies=[Depends(require_scope("chat"))])
+async def issue_websocket_ticket(
+    request: Request,
+    session_id: Optional[str] = None,
+    rt: JarvisRuntime = Depends(get_runtime),
+):
+    """Issue a short-lived single-use, session-bound ticket for WebSocket authentication."""
+    caller_identity = getattr(request.state, "caller_identity", None) or {
+        "auth_type": "local_token",
+        "key_id": "local",
+        "name": "local_admin",
+        "permissions": ["admin", "chat", "tools", "media"],
+    }
+    ticket = rt.key_mgr.issue_ws_ticket(caller_identity, session_id=session_id, ttl_seconds=60)
+    return {"ticket": ticket, "expires_in": 60, "session_id": session_id}
 
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -1764,14 +1971,31 @@ async def rotate_api_key(key_id: str, rt: JarvisRuntime = Depends(get_runtime)):
 
 @app.websocket("/ws/{session_id}")
 async def websocket_endpoint(ws: WebSocket, session_id: str):
-    # Authenticate WebSocket handshake via query param or header
-    token = ws.query_params.get("token") or ws.headers.get("x-auth-token")
-    if not token or token != LOCAL_AUTH_TOKEN:
+    rt: JarvisRuntime = getattr(ws.app.state, "jarvis", None)
+
+    # Reject long-lived credentials in WebSocket URLs
+    if "token" in ws.query_params or "api_key" in ws.query_params:
+        logger.warning(f"Rejecting WebSocket connection with long-lived credential in URL for session: {session_id}")
+        await ws.close(code=1008)
+        return
+
+    # Authenticate exclusively via short-lived, single-use, session-bound ticket
+    caller_identity = None
+    ticket = ws.query_params.get("ticket")
+    if ticket and rt and hasattr(rt, "key_mgr"):
+        caller_identity = rt.key_mgr.consume_ws_ticket(ticket, session_id=session_id)
+
+    if caller_identity is None:
         logger.warning(f"Rejecting unauthenticated WebSocket connection to session: {session_id}")
         await ws.close(code=1008)  # Policy Violation
         return
 
-    rt: JarvisRuntime = ws.app.state.jarvis
+    granted_scopes = caller_identity.get("permissions", [])
+    if "admin" not in granted_scopes and "chat" not in granted_scopes:
+        logger.warning(f"Rejecting WebSocket connection lacking chat scope: {session_id}")
+        await ws.close(code=1008)
+        return
+
     await rt.manager.connect(ws, session_id)
     rt.session_db.create_session(session_id)
 
@@ -1799,7 +2023,9 @@ async def websocket_endpoint(ws: WebSocket, session_id: str):
                             query=content,
                             conversation_history=history,
                             session_id=session_id,
-                            step_callback=lambda step: rt.manager.send_to_session(session_id, {"type": "agent_step", "step": step})
+                            step_callback=lambda step: rt.manager.send_to_session(session_id, {"type": "agent_step", "step": step}),
+                            caller_identity=caller_identity,
+                            granted_scopes=granted_scopes,
                         )
                     else:
                         ctx = await asyncio.to_thread(rt.memory.get_relevant_context, content)
@@ -1905,11 +2131,6 @@ if _os.environ.get("JARVIS_TESTING") != "1":
 hud_dir = JARVIS_ROOT / "hud"
 if hud_dir.exists():
     app.mount("/hud", StaticFiles(directory=str(hud_dir), html=True), name="hud")
-
-# Mount storage directory for serving images, videos, and other media assets
-storage_dir = JARVIS_ROOT / "storage"
-if storage_dir.exists():
-    app.mount("/storage", StaticFiles(directory=str(storage_dir)), name="storage")
 
 
 if __name__ == "__main__":

@@ -40,6 +40,7 @@ from modules.agent.tool_registry import (
     CloseAppInput,
     FocusWindowInput,
     BrowsePageInput,
+    validate_public_http_url,
     ExecuteCodeInput,
     SearchMemoryInput,
     EmptyInput,
@@ -141,6 +142,11 @@ class JarvisRuntime:
         )
         self.tts = StreamingTextToSpeech()
         self.stt = SpeechToText()
+        if self.gpu_scheduler and hasattr(self.gpu_scheduler, "register_vram_consumer"):
+            def _unload_stt_cuda():
+                if getattr(self.stt, "_device", None) == "cuda" and getattr(self.stt, "_model", None) is not None:
+                    self.stt._model = None
+            self.gpu_scheduler.register_vram_consumer("stt_cuda", _unload_stt_cuda)
         self.intent = DualModelIntentClassifier(self.llm)
         self.memory = HybridRAGMemory(self.llm)
         self.four_tier_memory = FourTierMemorySystem(self.memory)
@@ -158,6 +164,8 @@ class JarvisRuntime:
             self.image_gen = ImageGenerationEngine()
             self.image_edit = ImageEditEngine()
             self.image_studio_db = ImageStudioDB(db_path=str(config.DATA_DIR / "image_studio.db"))
+            if self.gpu_scheduler and hasattr(self.gpu_scheduler, "set_studio_db"):
+                self.gpu_scheduler.set_studio_db(self.image_studio_db)
             self.video_studio = VideoStudioEngine()
         except Exception as e:
             logger.warning(f"Could not initialize ImageGenerationEngine / Studio: {e}")
@@ -347,10 +355,14 @@ class JarvisRuntime:
             permission_category=ActionCategory.FOCUS_WINDOW
         )
 
+        def _safe_browse_page(url: str):
+            safe_url = validate_public_http_url(url)
+            return asyncio.run(self.browser_agent.fetch_page_content(safe_url))
+
         reg.register(
             name="browse_page",
             description="Headlessly fetch clean page text without taking mouse focus",
-            func=lambda url: asyncio.run(self.browser_agent.fetch_page_content(url)),
+            func=_safe_browse_page,
             schema_cls=BrowsePageInput,
             risk="medium",
             permission_category=ActionCategory.BROWSE_URL

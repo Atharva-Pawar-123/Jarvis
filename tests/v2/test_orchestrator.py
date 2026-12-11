@@ -209,3 +209,147 @@ class TestExecuteTask:
             ("Thinking" in str(c)) or (isinstance(c, dict) and c.get("event_type") in ["planning", "final_deliverable"])
             for c in callback_calls
         )
+
+
+def test_tool_registry_timed_out_and_unknown_states_on_cancelled_future():
+    """AC-007: Verify timed_out and unknown states on timed-out or cancelled running Futures."""
+    import threading
+    import time
+
+    reg = StructuredToolRegistry()
+    started = threading.Event()
+    release = threading.Event()
+
+    def slow_tool():
+        started.set()
+        release.wait(timeout=2.0)
+        return "done"
+
+    reg.register("slow", "slow tool", slow_tool, timeout=0.1)
+    t_res = reg.execute("slow", {})
+    assert t_res.success is False
+    assert t_res.status == "timed_out"
+    release.set()
+
+    # Now test cancelling while running -> status == "unknown"
+    started2 = threading.Event()
+    release2 = threading.Event()
+    cancel_evt = threading.Event()
+
+    def cancellable_slow_tool():
+        started2.set()
+        release2.wait(timeout=2.0)
+        return "done"
+
+    reg.register("slow2", "slow tool 2", cancellable_slow_tool, timeout=5)
+
+    def _trigger_cancel():
+        started2.wait(timeout=1.0)
+        time.sleep(0.05)
+        cancel_evt.set()
+
+    threading.Thread(target=_trigger_cancel, daemon=True).start()
+    c_res = reg.execute("slow2", {}, cancellation_token=cancel_evt)
+    release2.set()
+    assert c_res.success is False
+    assert c_res.status == "unknown"
+
+
+def test_cooperative_ollama_cancellation_aborts_streaming_and_retries():
+    """AC-007: Cooperative cancellation aborts Ollama streaming mid-stream without retries."""
+    import threading
+    from modules.llm import IntelligentLLMEngine, GenerationCancelledError
+
+    cancel_evt = threading.Event()
+    with patch("modules.llm.ollama.Client") as mock_client_cls, \
+         patch.object(IntelligentLLMEngine, "pre_warm"):
+        def fake_stream(*args, **kwargs):
+            yield {"message": {"content": "Hello "}}
+            cancel_evt.set()
+            yield {"message": {"content": "world"}}
+
+        mock_client_cls.return_value.chat.side_effect = fake_stream
+        engine = IntelligentLLMEngine("sys")
+        with pytest.raises(GenerationCancelledError):
+            engine.generate([{"role": "user", "content": "hi"}], stream=True, cancellation_token=cancel_evt)
+        # Must not retry after cancellation
+        assert mock_client_cls.return_value.chat.call_count == 1
+
+
+@pytest.mark.asyncio
+async def test_progress_aware_duplicate_detection_allows_retry_after_failure(mock_memory, permission_eng):
+    """AC-007: Failed action can be retried once; succeeded action is not repeated."""
+    attempts = [0]
+
+    def flaky_tool():
+        attempts[0] += 1
+        if attempts[0] == 1:
+            return {"success": False, "error": "transient error"}
+        return "recovered ok"
+
+    from modules.security.permission_engine import RiskLevel
+    permission_eng.policies["flaky"] = (RiskLevel.LOW, False)
+
+    reg = StructuredToolRegistry()
+    reg.register("flaky", "flaky tool", flaky_tool, schema_cls=EmptyInput)
+
+    llm_calls = [0]
+
+    def mock_generate(messages, stream=False):
+        llm_calls[0] += 1
+        if llm_calls[0] <= 3:
+            return json.dumps({"thought": "run", "action": "flaky", "action_input": {}})
+        return json.dumps({"thought": "done", "action": "FINAL_ANSWER", "final_answer": "Completed after retry."})
+
+    mock_llm = MagicMock()
+    mock_llm.generate = mock_generate
+    orch = UnifiedAgentOrchestrator(llm=mock_llm, tools=reg, memory=mock_memory, permission_engine=permission_eng)
+    result = await orch.execute_task("Run flaky tool", [])
+    assert "Completed after retry" in result
+    assert attempts[0] == 2
+
+
+@pytest.mark.asyncio
+async def test_autonomous_workflow_cancellation_and_gateway_scope_enforcement(tmp_path, mock_memory, permission_eng):
+    """RB-09 & AC-007: Mid-flight cancellation stops execution; chat-only scope cannot run tools."""
+    import threading
+    from modules.tasks.task_manager import PersistentTaskManager
+    from modules.autonomous_workflow import AutonomousWorkflowEngine
+
+    tm = PersistentTaskManager(db_path=tmp_path / "ac007_tasks.db")
+    reg = StructuredToolRegistry()
+    side_effects = []
+    reg.register("mutate", "mutate", lambda: side_effects.append("ran") or "ok", schema_cls=EmptyInput)
+
+    # 1. Gateway scope enforcement: chat-only caller cannot run 'mutate'
+    mock_llm = MagicMock()
+    mock_llm.generate = MagicMock(side_effect=[
+        json.dumps({"thought": "try tool", "action": "mutate", "action_input": {}}),
+        json.dumps({"thought": "denied", "action": "FINAL_ANSWER", "final_answer": "Tool denied."}),
+    ])
+    orch = UnifiedAgentOrchestrator(llm=mock_llm, tools=reg, memory=mock_memory, permission_engine=permission_eng)
+    out = await orch.execute_task("Do mutate", [], granted_scopes=["chat"])
+    assert "Tool denied" in out
+    assert side_effects == []
+
+    # 2. RB-09: Mid-flight cancellation stops autonomous workflow without continuing side effects
+    started = asyncio.Event()
+    async def slow_step(*args, **kwargs):
+        started.set()
+        await asyncio.sleep(0.5)
+        if kwargs.get("cancellation_token") and kwargs["cancellation_token"].is_set():
+            return "Task execution was cancelled."
+        side_effects.append("after_cancel")
+        return "done"
+
+    mock_orch = MagicMock()
+    mock_orch.llm = MagicMock()
+    mock_orch.llm.generate = MagicMock(return_value='[{"id": "s1", "desc": "step 1", "deps": []}]')
+    mock_orch.execute_task = AsyncMock(side_effect=slow_step)
+
+    wf = AutonomousWorkflowEngine(mock_orch, tm)
+    tid = await wf.start_autonomous_goal("Long goal")
+    await started.wait()
+    tm.cancel_task(tid)
+    await asyncio.sleep(0.6)
+    assert "after_cancel" not in side_effects

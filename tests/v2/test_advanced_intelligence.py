@@ -99,3 +99,45 @@ def test_image_models_explicit_selector():
     assert any("local" in mid or "controlnet" in mid for mid in model_ids)
     # NO auto option
     assert "auto" not in model_ids
+
+
+@pytest.mark.asyncio
+async def test_deep_research_structured_sources_claims_and_contradictions():
+    """AC-008: DeepResearchAgent emits structured sources, claim mappings, and contradiction flags."""
+    mock_llm = MagicMock()
+    mock_llm.generate.side_effect = [
+        '["solar efficiency 2026", "solar panel degradation disputes"]',
+        "# Executive Research Dossier\nCompiled with citations.",
+    ]
+    mock_search = MagicMock()
+    mock_search.search_and_answer.side_effect = [
+        [
+            {
+                "title": "Solar Breakthrough Confirmed",
+                "url": "https://energy.example.org/solar-2026",
+                "publisher": "Energy Journal",
+                "published_at": "2026-03-01",
+                "relevant_excerpt": "New perovskite cells achieved 34% efficiency, confirmed by lab tests.",
+            }
+        ],
+        [
+            {
+                "title": "Independent Lab Disputes Longevity",
+                "url": "https://review.example.net/solar-dispute",
+                "publisher": "Tech Review",
+                "published_at": "2026-04-10",
+                "relevant_excerpt": "However, independent tests contradict earlier longevity claims and declined after 200h.",
+            }
+        ],
+    ]
+
+    agent = DeepResearchAgent(llm=mock_llm, web_search_engine=mock_search)
+    res = await agent.conduct_research("Perovskite solar cells", max_subqueries=2)
+
+    assert len(res["sources"]) == 2
+    for src in res["sources"]:
+        for field in ("title", "url", "publisher", "published_at", "retrieved_at", "relevant_excerpt"):
+            assert field in src
+    assert len(res["claims"]) == 2
+    assert any(c["contradicted"] is True for c in res["claims"])
+    assert len(res["contradictions"]) >= 1

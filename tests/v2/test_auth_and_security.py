@@ -142,3 +142,150 @@ class TestApiKeyScopeEnforcement:
             assert res.status_code == 403
             assert "lacks required scope 'media'" in res.json().get("detail", "")
 
+    def test_chat_only_key_blocked_on_all_media_and_admin_key_routes(self, client):
+        mock_rt = MagicMock()
+        mock_rt.key_mgr.validate_key.return_value = {
+            "key_id": "k_chat",
+            "name": "chat-only",
+            "permissions": ["chat"],
+        }
+        with patch("server.api_server.get_runtime", return_value=mock_rt):
+            app.state.jarvis = mock_rt
+            headers = {"Authorization": "Bearer jv_live_chat_only"}
+
+            # RB-06: media routes rejected with 403
+            for method, path, body in [
+                ("GET", "/api/image/models", None),
+                ("GET", "/api/media/asset/1", None),
+                ("GET", "/api/image/sessions", None),
+                ("POST", "/api/image/segment", {"image": "abc"}),
+                ("POST", "/api/image/remove-bg", {"image": "abc"}),
+                ("POST", "/api/image/replace-bg", {"image": "abc"}),
+                ("POST", "/api/image/outpaint", {"image": "abc"}),
+                ("GET", "/api/image/library", None),
+                ("DELETE", "/api/image/library/1", None),
+            ]:
+                r = client.request(method, path, json=body, headers=headers)
+                assert r.status_code == 403, f"{method} {path} expected 403, got {r.status_code}"
+
+            # RB-07: key management routes rejected with 403 for non-admin
+            for method, path, body in [
+                ("GET", "/api/keys", None),
+                ("POST", "/api/keys/create", {"name": "x", "permissions": ["chat"]}),
+                ("DELETE", "/api/keys/k1", None),
+                ("POST", "/api/keys/k1/rotate", None),
+            ]:
+                r = client.request(method, path, json=body, headers=headers)
+                assert r.status_code == 403, f"{method} {path} expected 403, got {r.status_code}"
+
+
+class TestRevocationStorageWebSocketAndSSRF:
+    def test_revoked_api_key_immediately_rejected(self, client, tmp_path):
+        from server.api_keys import APIKeyManager
+        with patch("server.api_keys.DB_PATH", tmp_path / "keys.sqlite"):
+            mgr = APIKeyManager()
+            created = mgr.create_key("temp", ["chat", "media"])
+            raw_key = created["key"]
+            key_id = created["key_id"]
+
+            mock_rt = MagicMock()
+            mock_rt.key_mgr = mgr
+            with patch("server.api_server.get_runtime", return_value=mock_rt):
+                app.state.jarvis = mock_rt
+                headers = {"Authorization": f"Bearer {raw_key}"}
+                assert client.get("/api/settings", headers=headers).status_code == 200
+                assert mgr.revoke_key(key_id) is True
+                assert client.get("/api/settings", headers=headers).status_code == 401
+
+    def test_storage_static_mount_removed(self, client):
+        res = client.get("/storage/anything.png")
+        assert res.status_code == 404
+
+    def test_tool_registry_rejects_chat_only_scope(self):
+        from modules.agent.tool_registry import StructuredToolRegistry
+        reg = StructuredToolRegistry()
+        reg.register("echo", "echo", lambda text="ok": text)
+        ok_res = reg.execute("echo", {"text": "hi"}, granted_scopes=["chat", "tools"])
+        assert ok_res.success is True
+        denied_res = reg.execute("echo", {"text": "hi"}, granted_scopes=["chat"])
+        assert denied_res.success is False
+        assert "Forbidden" in denied_res.error
+
+    def test_ws_ticket_single_use_and_auth(self, client, tmp_path):
+        from starlette.websockets import WebSocketDisconnect
+        from server.api_keys import APIKeyManager
+
+        with patch("server.api_keys.DB_PATH", tmp_path / "ws_keys.sqlite"):
+            mgr = APIKeyManager()
+            created = mgr.create_key("ws-chat", ["chat"])
+            raw_key = created["key"]
+
+            async def _accept_ws(w, s):
+                await w.accept()
+
+            mock_rt = MagicMock()
+            mock_rt.key_mgr = mgr
+            mock_rt.manager.connect = AsyncMock(side_effect=_accept_ws)
+            mock_rt.manager.disconnect = MagicMock()
+            mock_rt.session_db.create_session = MagicMock()
+
+            with patch("server.api_server.get_runtime", return_value=mock_rt):
+                app.state.jarvis = mock_rt
+                # Issue single-use session-bound ticket with managed API key
+                t_res = client.post("/api/ws/ticket?session_id=s1", headers={"Authorization": f"Bearer {raw_key}"})
+                assert t_res.status_code == 200
+                ticket = t_res.json()["ticket"]
+
+                # Connect with ticket to bound session succeeds
+                with client.websocket_connect(f"/ws/s1?ticket={ticket}") as ws:
+                    ws.send_json({"type": "ping"})
+                    assert ws.receive_json() == {"type": "pong"}
+
+                # Replaying same ticket is rejected (1008)
+                with pytest.raises(WebSocketDisconnect):
+                    with client.websocket_connect(f"/ws/s1?ticket={ticket}"):
+                        pass
+
+                # Session binding: ticket for s1 rejected on s2
+                t_res2 = client.post("/api/ws/ticket?session_id=s1", headers={"Authorization": f"Bearer {raw_key}"})
+                ticket2 = t_res2.json()["ticket"]
+                with pytest.raises(WebSocketDisconnect):
+                    with client.websocket_connect(f"/ws/s2?ticket={ticket2}"):
+                        pass
+
+                # Expired ticket rejected
+                expired_ticket = mgr.issue_ws_ticket(
+                    {"auth_type": "api_key", "key_id": "k", "permissions": ["chat"]},
+                    session_id="s1",
+                    ttl_seconds=1,
+                )
+                with patch("server.api_keys.time.time", return_value=9999999999.0):
+                    with pytest.raises(WebSocketDisconnect):
+                        with client.websocket_connect(f"/ws/s1?ticket={expired_ticket}"):
+                            pass
+
+                # Long-lived credentials in WebSocket URLs rejected
+                with pytest.raises(WebSocketDisconnect):
+                    with client.websocket_connect(f"/ws/s1?token={LOCAL_AUTH_TOKEN}"):
+                        pass
+                with pytest.raises(WebSocketDisconnect):
+                    with client.websocket_connect(f"/ws/s1?token={raw_key}"):
+                        pass
+                with pytest.raises(WebSocketDisconnect):
+                    with client.websocket_connect(f"/ws/s1?api_key={raw_key}"):
+                        pass
+
+    def test_ssrf_private_ip_redirect_blocked(self):
+        from modules.agent.tool_registry import validate_public_http_url
+        with pytest.raises(ValueError, match="Blocked SSRF"):
+            validate_public_http_url("http://127.0.0.1:8080/secret")
+
+        # Redirect from public IP to private IP must also be blocked
+        redirect_resp = MagicMock(is_redirect=True, is_permanent_redirect=False, status_code=302, headers={"location": "http://169.254.169.254/latest/meta-data/"})
+        with patch("socket.getaddrinfo", side_effect=[
+            [(2, 1, 6, "", ("93.184.216.34", 80))],
+            [(2, 1, 6, "", ("169.254.169.254", 80))],
+        ]), patch("requests.head", return_value=redirect_resp):
+            with pytest.raises(ValueError, match="Blocked SSRF"):
+                validate_public_http_url("http://example.com/redirect")
+

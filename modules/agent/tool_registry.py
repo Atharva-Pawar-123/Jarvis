@@ -33,6 +33,7 @@ class ToolExecutionResult(BaseModel):
     tool_name: str
     success: bool
     result: str
+    status: str = "completed"  # completed, failed, timed_out, unknown, cancelled
     error: Optional[str] = None
     execution_time_ms: int = 0
 
@@ -49,6 +50,54 @@ class CloseAppInput(BaseModel):
 
 class FocusWindowInput(BaseModel):
     window_name: str = Field(..., description="Title or keyword of window to focus")
+
+def validate_public_http_url(url: str, max_redirects: int = 5) -> str:
+    """Validate that url is http(s) and does not resolve or redirect to private/loopback/link-local IPs."""
+    import ipaddress
+    import socket
+    from urllib.parse import urljoin, urlparse
+    import requests
+
+    def _check_url(candidate: str) -> None:
+        parsed = urlparse(candidate)
+        if parsed.scheme not in ("http", "https") or not parsed.hostname:
+            raise ValueError(f"Blocked unsafe URL scheme or host: {candidate}")
+        host = parsed.hostname
+        try:
+            infos = socket.getaddrinfo(host, parsed.port or (443 if parsed.scheme == "https" else 80))
+        except socket.gaierror as exc:
+            raise ValueError(f"Failed to resolve host '{host}': {exc}") from exc
+        if not infos:
+            raise ValueError(f"No DNS records resolved for host '{host}'")
+        for info in infos:
+            ip_str = info[4][0].split("%")[0]
+            ip_obj = ipaddress.ip_address(ip_str)
+            if (
+                ip_obj.is_private
+                or ip_obj.is_loopback
+                or ip_obj.is_link_local
+                or ip_obj.is_reserved
+                or ip_obj.is_multicast
+                or ip_obj.is_unspecified
+            ):
+                raise ValueError(f"Blocked SSRF access to private/internal IP {ip_str} ({candidate})")
+
+    current = url
+    for _ in range(max_redirects + 1):
+        _check_url(current)
+        try:
+            resp = requests.head(current, allow_redirects=False, timeout=5)
+        except Exception:
+            return current
+        if resp.is_redirect or resp.is_permanent_redirect or (300 <= resp.status_code < 400 and "location" in resp.headers):
+            loc = resp.headers.get("location", "")
+            if not loc:
+                return current
+            current = urljoin(current, loc)
+            continue
+        return current
+    raise ValueError(f"Too many redirects while validating URL: {url}")
+
 
 class BrowsePageInput(BaseModel):
     url: str = Field(..., description="HTTP or HTTPS URL to fetch content from")
@@ -109,8 +158,13 @@ class EmptyInput(BaseModel):
 class StructuredToolRegistry:
     """Manages all canonical tools available to JARVIS agents with Pydantic validation."""
 
-    def __init__(self):
+    def __init__(self, permission_engine: Any = None):
         self._tools: Dict[str, Dict[str, Any]] = {}
+        self._permission_engine = permission_engine
+
+    def set_permission_engine(self, permission_engine: Any) -> None:
+        """Attach a PermissionEngine gateway for tool-level authorization."""
+        self._permission_engine = permission_engine
 
     def register(
         self,
@@ -196,19 +250,73 @@ class StructuredToolRegistry:
             })
         return json.dumps(tool_docs, indent=2)
 
-    def execute(self, name: str, arguments: Dict[str, Any]) -> ToolExecutionResult:
-        """Executes a tool with strict argument unpacking, validation, and error boundaries."""
+    def execute(
+        self,
+        name: str,
+        arguments: Dict[str, Any],
+        granted_scopes: Optional[List[str]] = None,
+        caller_identity: Optional[Dict[str, Any]] = None,
+        cancellation_token: Any = None,
+        session_id: Optional[str] = None,
+        permission_checked: bool = False,
+    ) -> ToolExecutionResult:
+        """Executes a tool with gateway authorization, argument validation, cancellation, and timeout states."""
         start_t = time.time()
+
+        if cancellation_token is not None and getattr(cancellation_token, "is_set", lambda: False)():
+            return ToolExecutionResult(
+                tool_name=name,
+                success=False,
+                status="cancelled",
+                result="",
+                error=f"Tool '{name}' execution cancelled before start.",
+                execution_time_ms=int((time.time() - start_t) * 1000),
+            )
+
+        if granted_scopes is not None:
+            if "admin" not in granted_scopes and "tools" not in granted_scopes:
+                return ToolExecutionResult(
+                    tool_name=name,
+                    success=False,
+                    status="failed",
+                    result="",
+                    error=f"Forbidden: caller lacks required 'tools' scope to execute '{name}'. Granted: {granted_scopes}",
+                    execution_time_ms=int((time.time() - start_t) * 1000),
+                )
 
         if name not in self._tools:
             return ToolExecutionResult(
                 tool_name=name,
                 success=False,
+                status="failed",
                 result="",
                 error=f"Tool '{name}' is not registered in JARVIS tools."
             )
 
         tool_meta = self._tools[name]
+        if not permission_checked and self._permission_engine is not None:
+            perm_cat = tool_meta.get("permission_category", name)
+            try:
+                import asyncio
+                coro = self._permission_engine.verify_and_authorize(
+                    perm_cat, arguments if isinstance(arguments, dict) else {"value": arguments}, session_id=session_id
+                )
+                try:
+                    asyncio.get_running_loop()
+                    # Already on running loop; cannot block synchronously
+                except RuntimeError:
+                    authorized, reason = asyncio.run(coro)
+                    if not authorized:
+                        return ToolExecutionResult(
+                            tool_name=name,
+                            success=False,
+                            status="failed",
+                            result="",
+                            error=f"Permission Denied: {reason}",
+                            execution_time_ms=int((time.time() - start_t) * 1000),
+                        )
+            except Exception as perm_err:
+                logger.warning(f"Gateway permission check failed for '{name}': {perm_err}")
         func = tool_meta["func"]
         schema_cls = tool_meta.get("schema_cls")
 
@@ -268,7 +376,35 @@ class StructuredToolRegistry:
             executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
             try:
                 future = executor.submit(_invoke)
-                res = future.result(timeout=timeout)
+                if cancellation_token is not None:
+                    deadline = time.monotonic() + float(timeout)
+                    while True:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            future.cancel()
+                            raise concurrent.futures.TimeoutError()
+                        try:
+                            res = future.result(timeout=min(0.05, remaining))
+                            break
+                        except concurrent.futures.TimeoutError:
+                            if getattr(cancellation_token, "is_set", lambda: False)():
+                                did_cancel = future.cancel()
+                                elapsed = int((time.time() - start_t) * 1000)
+                                status_val = "cancelled" if did_cancel else "unknown"
+                                return ToolExecutionResult(
+                                    tool_name=name,
+                                    success=False,
+                                    status=status_val,
+                                    result="",
+                                    error=(
+                                        f"Tool '{name}' cancelled before execution."
+                                        if did_cancel
+                                        else f"Tool '{name}' cancelled while running; outcome is unknown."
+                                    ),
+                                    execution_time_ms=elapsed,
+                                )
+                else:
+                    res = future.result(timeout=timeout)
             finally:
                 # Do not wait for stalled worker thread to prevent freezing the orchestrator
                 executor.shutdown(wait=False, cancel_futures=True)
@@ -299,6 +435,7 @@ class StructuredToolRegistry:
                 return ToolExecutionResult(
                     tool_name=name,
                     success=False,
+                    status="failed",
                     result=str(res) if res is not False else "",
                     error=str(err_msg),
                     execution_time_ms=elapsed
@@ -307,6 +444,7 @@ class StructuredToolRegistry:
             return ToolExecutionResult(
                 tool_name=name,
                 success=True,
+                status="completed",
                 result=str(res),
                 execution_time_ms=elapsed
             )
@@ -317,6 +455,7 @@ class StructuredToolRegistry:
             return ToolExecutionResult(
                 tool_name=name,
                 success=False,
+                status="timed_out",
                 result="",
                 error=f"Execution timed out after {timeout}s",
                 execution_time_ms=elapsed
@@ -327,6 +466,7 @@ class StructuredToolRegistry:
             return ToolExecutionResult(
                 tool_name=name,
                 success=False,
+                status="failed",
                 result="",
                 error=str(e),
                 execution_time_ms=elapsed

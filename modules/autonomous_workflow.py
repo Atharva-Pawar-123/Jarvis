@@ -38,7 +38,13 @@ class AutonomousWorkflowEngine:
         self.orchestrator = orchestrator
         self.task_manager = task_manager
 
-    async def start_autonomous_goal(self, goal: str, title: Optional[str] = None) -> str:
+    async def start_autonomous_goal(
+        self,
+        goal: str,
+        title: Optional[str] = None,
+        caller_identity: Optional[Dict[str, Any]] = None,
+        granted_scopes: Optional[List[str]] = None,
+    ) -> str:
         """
         Decomposes user goal, registers a persistent task, and launches background execution.
         Returns task_id immediately so caller/UI doesn't block.
@@ -52,19 +58,46 @@ class AutonomousWorkflowEngine:
         task_id = task["task_id"]
 
         # Run workflow in background asyncio task
-        asyncio.create_task(self._run_goal_pipeline(task_id, goal))
+        asyncio.create_task(
+            self._run_goal_pipeline(
+                task_id,
+                goal,
+                caller_identity=caller_identity,
+                granted_scopes=granted_scopes,
+            )
+        )
         return task_id
 
-    async def resume_goal(self, task_id: str) -> bool:
+    async def resume_goal(
+        self,
+        task_id: str,
+        caller_identity: Optional[Dict[str, Any]] = None,
+        granted_scopes: Optional[List[str]] = None,
+    ) -> bool:
         """Resumes an interrupted or paused task from its last saved checkpoint."""
         task = self.task_manager.resume_task(task_id)
         if not task:
             return False
 
-        asyncio.create_task(self._run_goal_pipeline(task_id, task["goal"], is_resumed=True))
+        asyncio.create_task(
+            self._run_goal_pipeline(
+                task_id,
+                task["goal"],
+                is_resumed=True,
+                caller_identity=caller_identity,
+                granted_scopes=granted_scopes,
+            )
+        )
         return True
 
-    async def _run_goal_pipeline(self, task_id: str, goal: str, is_resumed: bool = False):
+    async def _run_goal_pipeline(
+        self,
+        task_id: str,
+        goal: str,
+        is_resumed: bool = False,
+        caller_identity: Optional[Dict[str, Any]] = None,
+        granted_scopes: Optional[List[str]] = None,
+    ):
         """Pipeline executing decomposed subtasks via dependency-aware DAG."""
         logger.info(f"Starting DAG pipeline execution for task {task_id} (resumed={is_resumed}): {goal}")
         cancel_token = self.task_manager.get_cancellation_token(task_id)
@@ -223,17 +256,38 @@ class AutonomousWorkflowEngine:
                 # Helper to execute single node
                 async def _exec_node(node: DAGNode):
                     if self.task_manager.is_cancelled(task_id):
+                        node.status = "cancelled"
                         return
                     dep_contexts = "\n".join([f"[{dep}]: {nodes[dep].output[:300]}" for dep in node.dependencies if dep in nodes and nodes[dep].output])
                     query = f"Autonomous Goal: {goal}\nDependencies Context:\n{dep_contexts}\n\nExecute task node: {node.description}"
-                    out = await self.orchestrator.execute_task(
-                        query=query,
-                        conversation_history=[],
-                        cancellation_token=cancel_token
-                    )
-                    node.output = out
-                    node.status = "completed"
-                    step_outputs[node.id] = out
+                    try:
+                        import inspect
+                        exec_kwargs: Dict[str, Any] = {
+                            "query": query,
+                            "conversation_history": [],
+                            "cancellation_token": cancel_token,
+                        }
+                        sig = inspect.signature(self.orchestrator.execute_task)
+                        if caller_identity is not None and "caller_identity" in sig.parameters:
+                            exec_kwargs["caller_identity"] = caller_identity
+                        if granted_scopes is not None and "granted_scopes" in sig.parameters:
+                            exec_kwargs["granted_scopes"] = granted_scopes
+                        out = await self.orchestrator.execute_task(**exec_kwargs)
+                        if self.task_manager.is_cancelled(task_id):
+                            node.status = "cancelled"
+                            return
+                        node.output = out
+                        node.status = "completed"
+                        step_outputs[node.id] = out
+                    except asyncio.CancelledError:
+                        node.status = "cancelled"
+                        raise
+                    except TimeoutError as tex:
+                        node.status = "timed_out"
+                        node.output = str(tex)
+                    except Exception as nex:
+                        node.status = "failed"
+                        node.output = str(nex)
 
                 # Execute ready nodes concurrently
                 await asyncio.gather(*[_exec_node(n) for n in ready_nodes])
@@ -241,6 +295,7 @@ class AutonomousWorkflowEngine:
                 completed_count = sum(1 for n in nodes.values() if n.status == "completed")
                 checkpoint["dag_nodes"] = raw_nodes
                 checkpoint["step_outputs"] = step_outputs
+                checkpoint["node_states"] = {nid: n.status for nid, n in nodes.items()}
 
                 self.task_manager.update_progress(
                     task_id=task_id,

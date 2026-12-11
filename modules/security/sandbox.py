@@ -1,7 +1,8 @@
 """
-modules/security/sandbox.py — Hardened Process Sandbox for Code Execution (V2.1)
-=================================================================================
-Executes generated Python scripts in an isolated subprocess with:
+modules/security/sandbox.py — Restricted Subprocess Execution for Code (V2.1)
+=============================================================================
+Runs generated Python scripts via restricted subprocess execution (not OS/container
+VM isolation) with:
 - Stripped credential environment variables (AWS_*, GMAIL_*, HA_*, TELEGRAM_*, OPENWEATHER_*)
 - Denied parent inheritance
 - Memory caps (512MB) and strict execution timeouts (max 15s)

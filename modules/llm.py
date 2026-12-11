@@ -1,11 +1,16 @@
 import logging
 import threading
 import time
+from contextlib import contextmanager
 from typing import List, Dict, Callable
 import ollama
 import diskcache
 
 import config
+
+class GenerationCancelledError(RuntimeError):
+    """Raised when an LLM generation call is cooperatively cancelled."""
+
 
 class IntelligentLLMEngine:
     """
@@ -25,6 +30,7 @@ class IntelligentLLMEngine:
         self.stream_callback = stream_callback
         self.state_callback = state_callback
         self.gpu_scheduler = gpu_scheduler
+        self._lease_state = threading.local()
         
         self.client = ollama.Client(host=config.OLLAMA_HOST)
         self.cache = diskcache.Cache(str(config.CACHE_DIR), size_limit=500 * 1024 * 1024)
@@ -37,96 +43,158 @@ class IntelligentLLMEngine:
         logging.info(f"LLM Engine initialized. Primary: {self.PRIMARY_MODEL} | Fast: {self.FAST_MODEL}")
 
     def pre_warm(self):
-        """Pre-loads models into GPU VRAM."""
+        """Pre-loads models into GPU VRAM under the GPU scheduler lease."""
         try:
-            for model in [self.FAST_MODEL, self.PRIMARY_MODEL, self.CODER_MODEL]:
-                self.client.generate(model=model, prompt="hi", keep_alive=config.OLLAMA_KEEP_ALIVE)
-            logging.info("All models warm and ready.")
+            with self._gpu_lease("llm"):
+                for model in [self.FAST_MODEL, self.PRIMARY_MODEL, self.CODER_MODEL]:
+                    self.client.generate(model=model, prompt="hi", keep_alive=config.OLLAMA_KEEP_ALIVE)
+                logging.info("All models warm and ready.")
         except Exception as e:
             logging.error(f"Failed to pre-warm models: {e}")
 
-    def generate(self, messages: List[Dict], stream: bool = True, use_cot: bool = False, model: str = None) -> str:
-        model = model or self.PRIMARY_MODEL
-        
-        # Coordinate GPU VRAM allocation if scheduler is attached
-        if self.gpu_scheduler and hasattr(self.gpu_scheduler, "prepare_for_llm"):
-            try:
+    @contextmanager
+    def _gpu_lease(self, consumer: str = "llm"):
+        """Single non-reentrant GPU lease boundary for the current thread."""
+        if getattr(self._lease_state, "active", False):
+            yield
+            return
+
+        scheduler = self.gpu_scheduler
+        if not scheduler:
+            yield
+            return
+
+        self._lease_state.active = True
+        try:
+            if hasattr(scheduler, "acquire_gpu_lease_sync"):
+                with scheduler.acquire_gpu_lease_sync(consumer):
+                    yield
+            elif hasattr(scheduler, "acquire_gpu_lease"):
                 import asyncio
-                try:
-                    loop = asyncio.get_running_loop()
-                    if loop.is_running():
-                        # We're in a sync method called from an async context.
-                        # Schedule the coroutine on the running loop and block
-                        # this worker thread until it completes.
-                        future = asyncio.run_coroutine_threadsafe(
-                            self.gpu_scheduler.prepare_for_llm(), loop
+                cm = scheduler.acquire_gpu_lease(consumer)
+                if hasattr(cm, "__aenter__"):
+                    try:
+                        loop = asyncio.get_running_loop()
+                    except RuntimeError:
+                        loop = None
+                    if loop is not None and loop.is_running():
+                        raise RuntimeError(
+                            "Cannot acquire GPU lease synchronously on a running event-loop thread; "
+                            "dispatch via asyncio.to_thread()."
                         )
-                        future.result(timeout=10)
-                except RuntimeError:
-                    # No running loop — safe to use asyncio.run()
-                    asyncio.run(self.gpu_scheduler.prepare_for_llm())
-            except Exception as e:
-                logging.warning(f"GPU scheduler prepare_for_llm failed: {e}")
-
-        retries = 3
-        for attempt in range(retries):
-            try:
-                if use_cot:
-                    return self.chain_of_thought(messages, model)
-                
-                # Prepend the system prompt if not present
-                has_system = any(m.get("role") == "system" for m in messages)
-                final_messages = messages.copy()
-                if not has_system:
-                    final_messages.insert(0, {"role": "system", "content": self.system_prompt})
-                
-                if stream:
-                    return self._generate_streaming(final_messages, model)
+                    else:
+                        new_loop = asyncio.new_event_loop()
+                        try:
+                            new_loop.run_until_complete(cm.__aenter__())
+                            try:
+                                yield
+                            except BaseException as exc:
+                                new_loop.run_until_complete(
+                                    cm.__aexit__(type(exc), exc, exc.__traceback__)
+                                )
+                                raise
+                            else:
+                                new_loop.run_until_complete(cm.__aexit__(None, None, None))
+                        finally:
+                            new_loop.close()
                 else:
-                    return self._generate_blocking(final_messages, model)
-            except Exception as e:
-                logging.warning(f"Ollama generation failed (attempt {attempt+1}/{retries}): {e}")
-                time.sleep(2)
-        
-        raise RuntimeError(f"Ollama is unreachable after {retries} retries.")
+                    yield
+            else:
+                yield
+        finally:
+            self._lease_state.active = False
 
-    def _generate_streaming(self, messages: List[Dict], model: str) -> str:
-        if self.state_callback:
-            self.state_callback("thinking")
-            
-        stream = self.client.chat(model=model, messages=messages, stream=True)
-        full_response = ""
-        
-        for chunk in stream:
-            content = chunk.get("message", {}).get("content", "")
-            if content:
-                full_response += content
-                if self.stream_callback:
-                    self.stream_callback(content)
-                    
-        # Token count approximation since stream=True doesn't easily return eval_count in python client sometimes,
-        # but we do our best simple count
-        self.token_counter["primary" if model == self.PRIMARY_MODEL else "fast"] += len(full_response) // 4
-        
-        if self.state_callback:
-            self.state_callback("idle")
-            
-        return full_response
+    def generate(self, messages: List[Dict], stream: bool = True, use_cot: bool = False, model: str = None, cancellation_token=None) -> str:
+        model = model or self.PRIMARY_MODEL
 
-    def _generate_blocking(self, messages: List[Dict], model: str) -> str:
-        response = self.client.chat(model=model, messages=messages, stream=False)
-        content = response.get("message", {}).get("content", "")
-        
-        # Track usage
-        tokens = response.get("eval_count", len(content)//4)
-        if model == self.PRIMARY_MODEL:
-            self.token_counter["primary"] += tokens
-        elif model == self.FAST_MODEL:
-            self.token_counter["fast"] += tokens
-        elif model == self.CODER_MODEL:
-            self.token_counter["coder"] += tokens
-            
-        return content
+        def _is_cancelled() -> bool:
+            return bool(cancellation_token is not None and getattr(cancellation_token, "is_set", lambda: False)())
+
+        with self._gpu_lease("llm"):
+            retries = 3
+            for attempt in range(retries):
+                if _is_cancelled():
+                    raise GenerationCancelledError("LLM generation cancelled.")
+                try:
+                    if use_cot:
+                        return self.chain_of_thought(messages, model)
+
+                    # Prepend the system prompt if not present
+                    has_system = any(m.get("role") == "system" for m in messages)
+                    final_messages = messages.copy()
+                    if not has_system:
+                        final_messages.insert(0, {"role": "system", "content": self.system_prompt})
+
+                    if stream:
+                        return self._generate_streaming(final_messages, model, cancellation_token=cancellation_token)
+                    else:
+                        return self._generate_blocking(final_messages, model, cancellation_token=cancellation_token)
+                except GenerationCancelledError:
+                    raise
+                except Exception as e:
+                    if _is_cancelled():
+                        raise GenerationCancelledError("LLM generation cancelled.") from e
+                    logging.warning(f"Ollama generation failed (attempt {attempt+1}/{retries}): {e}")
+                    time.sleep(2)
+
+            raise RuntimeError(f"Ollama is unreachable after {retries} retries.")
+
+    def _generate_streaming(self, messages: List[Dict], model: str, cancellation_token=None) -> str:
+        def _is_cancelled() -> bool:
+            return bool(cancellation_token is not None and getattr(cancellation_token, "is_set", lambda: False)())
+
+        with self._gpu_lease("llm"):
+            if _is_cancelled():
+                raise GenerationCancelledError("LLM streaming generation cancelled before start.")
+            if self.state_callback:
+                self.state_callback("thinking")
+
+            stream = self.client.chat(model=model, messages=messages, stream=True)
+            full_response = ""
+
+            try:
+                for chunk in stream:
+                    if _is_cancelled():
+                        if hasattr(stream, "close"):
+                            try:
+                                stream.close()
+                            except Exception:
+                                pass
+                        raise GenerationCancelledError("LLM streaming generation cancelled mid-stream.")
+                    content = chunk.get("message", {}).get("content", "")
+                    if content:
+                        full_response += content
+                        if self.stream_callback:
+                            self.stream_callback(content)
+            finally:
+                if self.state_callback:
+                    self.state_callback("idle")
+
+            # Token count approximation since stream=True doesn't easily return eval_count in python client sometimes,
+            # but we do our best simple count
+            self.token_counter["primary" if model == self.PRIMARY_MODEL else "fast"] += len(full_response) // 4
+
+            return full_response
+
+    def _generate_blocking(self, messages: List[Dict], model: str, cancellation_token=None) -> str:
+        if cancellation_token is not None and getattr(cancellation_token, "is_set", lambda: False)():
+            raise GenerationCancelledError("LLM blocking generation cancelled.")
+        with self._gpu_lease("llm"):
+            response = self.client.chat(model=model, messages=messages, stream=False)
+            if cancellation_token is not None and getattr(cancellation_token, "is_set", lambda: False)():
+                raise GenerationCancelledError("LLM blocking generation cancelled after response.")
+            content = response.get("message", {}).get("content", "")
+
+            # Track usage
+            tokens = response.get("eval_count", len(content)//4)
+            if model == self.PRIMARY_MODEL:
+                self.token_counter["primary"] += tokens
+            elif model == self.FAST_MODEL:
+                self.token_counter["fast"] += tokens
+            elif model == self.CODER_MODEL:
+                self.token_counter["coder"] += tokens
+
+            return content
 
     def chain_of_thought(self, messages: List[Dict], model: str = None) -> str:
         model = model or self.PRIMARY_MODEL

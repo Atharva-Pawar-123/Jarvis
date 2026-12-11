@@ -2,7 +2,7 @@
 modules/code_engine.py — JARVIS Local Code Execution Engine
 ===========================================================
 Extracts Python code blocks from LLM responses, sanitizes them,
-and executes them safely using the HardenedSandbox.
+and runs them via restricted subprocess execution (HardenedSandbox).
 """
 
 import logging

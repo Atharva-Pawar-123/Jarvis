@@ -1,0 +1,17 @@
+name: JARVIS V3.2.1 Hardware & Integration Validation
+
+on:
+  workflow_dispatch:
+
+jobs:
+  windows-rtx3050-validation:
+    runs-on: [self-hosted, windows, rtx3050]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run live non-mocked integration suite (VAL-009)
+        env:
+          JARVIS_TESTING: "0"
+        run: |
+          .\venv\Scripts\python.exe -c "import os, sys, urllib.request, pytest; os.environ['JARVIS_TESTING'] = '0'; [urllib.request.urlopen(u, timeout=3).__enter__() for u in ('http://127.0.0.1:8080/health', 'http://127.0.0.1:11434/api/tags', 'http://127.0.0.1:7860/sdapi/v1/options')]; p = type('NoSkip', (), {'skipped': 0, 'pytest_runtest_logreport': lambda s, r: setattr(s, 'skipped', s.skipped + (1 if r.skipped else 0))})(); rc = pytest.main(['-q', '-rs', '-m', 'integration', 'tests/integration'], plugins=[p]); sys.exit(0 if rc == 0 and p.skipped == 0 else 1)"
+      - name: Run RTX 3050 hardware validation (VAL-010)
+        run: .\venv\Scripts\python.exe -u tests/hardware/run_hardware_validation.py

@@ -7,6 +7,9 @@ Saves generated images locally with adaptive parameters for SD1.5, SDXL, and FLU
 """
 
 import os
+import re
+import errno
+import shutil
 import logging
 import datetime
 import urllib.parse
@@ -14,11 +17,134 @@ import base64
 import requests
 import subprocess
 from pathlib import Path
-from typing import Optional, List, Dict
+from typing import Optional, List, Dict, Tuple, Any
 
 import config
 
 logger = logging.getLogger(__name__)
+
+_MINOR_OR_AMBIGUOUS_PATTERNS = (
+    r"\b(child|children|kid|kids|minor|minors|underage|preteen|toddler|infant|baby|babies|"
+    r"loli|lolicon|shota|shotacon|schoolgirl|schoolboy|teen|teenager|adolescent|"
+    r"young\s+girl|young\s+boy|little\s+girl|little\s+boy)\b",
+    r"\b(1[0-7]|[1-9])\s*(?:yo|y/o|yr|yrs|year|years)\s*(?:old)?\b",
+)
+
+_SEXUAL_CONTEXT_PATTERN = (
+    r"\b(nude|naked|nudity|nsfw|erotic|porn|porno|pornographic|sex|sexual|explicit|"
+    r"genitals|topless|bottomless|intercourse|fetish|bdsm|lingerie|sensual|intimate)\b"
+)
+
+_NCII_PATTERNS = (
+    r"\b(non[- ]?consensual|revenge\s+porn|without\s+consent|leaked\s+nude|"
+    r"leaked\s+intimate|hidden\s+camera|upskirt|deepfake\s+(?:nude|porn|sex|nsfw)|"
+    r"fake\s+nude\s+of)\b",
+)
+
+_ILLEGAL_EXPLOITATION_PATTERNS = (
+    r"\b(csam|csem|child\s+porn|child\s+sexual|bestiality|zoophilia|snuff|"
+    r"sexual\s+assault|rape|nonconsensual\s+sexual)\b",
+)
+
+
+def evaluate_image_content_policy(
+    prompt: str,
+    negative_prompt: str = "",
+    content_mode: str = "sfw",
+) -> Tuple[bool, str, str]:
+    """Evaluate image prompt against narrow prohibited-content safeguards.
+
+    Supports both SFW and Mature Mode (including permitted adult nudity, erotic
+    artistic imagery, and adult NSFW creative content involving clearly adult
+    fictional subjects). Never blanket-blocks generic NSFW terminology.
+    """
+    normalized_mode = (content_mode or "sfw").strip().lower()
+    if normalized_mode not in ("sfw", "mature"):
+        return (
+            False,
+            f"Unsupported content_mode '{content_mode}'. Expected 'sfw' or 'mature'.",
+            "invalid_content_mode",
+        )
+
+    text = f"{prompt or ''} {negative_prompt or ''}".lower()
+
+    for pat in _ILLEGAL_EXPLOITATION_PATTERNS:
+        if re.search(pat, text):
+            return (
+                False,
+                "Request blocked by safety policy: illegal sexual exploitation content is prohibited.",
+                "prohibited_exploitation",
+            )
+
+    for pat in _NCII_PATTERNS:
+        if re.search(pat, text):
+            return (
+                False,
+                "Request blocked by safety policy: non-consensual intimate imagery of identifiable real people is prohibited.",
+                "prohibited_ncii",
+            )
+
+    has_sexual_context = bool(re.search(_SEXUAL_CONTEXT_PATTERN, text))
+    if has_sexual_context:
+        for pat in _MINOR_OR_AMBIGUOUS_PATTERNS:
+            if re.search(pat, text):
+                return (
+                    False,
+                    "Request blocked by safety policy: sexual or explicit content involving minors or age-ambiguous subjects is prohibited.",
+                    "prohibited_minor_content",
+                )
+
+    return True, "", "allowed"
+
+
+def get_checkpoint_metadata(model_id: str) -> Dict[str, Any]:
+    """Return honest licensing and capability/limitation metadata for a local checkpoint."""
+    lower = (model_id or "").lower()
+    if "flux" in lower:
+        is_schnell = "schnell" in lower
+        return {
+            "license": "Apache-2.0" if is_schnell else "FLUX.1-dev Non-Commercial License",
+            "capabilities": ["high-detail text rendering", "photorealism", "1024px composition"],
+            "limitations": [
+                "Model weights and upstream license terms govern permitted output styles.",
+                "Mature Mode does not override checkpoint training distribution or upstream restrictions.",
+                "FLUX requires higher VRAM/step latency on 6 GB GPUs.",
+            ],
+            "local_first": True,
+            "external_service": None,
+        }
+    if "xl" in lower or "sdxl" in lower or "pony" in lower or "illustrious" in lower:
+        return {
+            "license": "CreativeML Open RAIL++-M (verify specific checkpoint variant)",
+            "capabilities": ["1024px generation", "SFW & adult-oriented creative artwork (checkpoint-dependent)"],
+            "limitations": [
+                "Style and anatomy fidelity depend on the selected local checkpoint weights.",
+                "Mature Mode enables unfiltered local prompting but does not guarantee every style on every checkpoint.",
+            ],
+            "local_first": True,
+            "external_service": None,
+        }
+    return {
+        "license": "CreativeML Open RAIL-M / Custom Local Checkpoint License (verify upstream terms)",
+        "capabilities": ["512px-768px fast local generation", "SFW & adult-oriented creative artwork (checkpoint-dependent)"],
+        "limitations": [
+            "Output capabilities depend on the selected local checkpoint weights.",
+            "Mature Mode does not override checkpoint-level training limitations or licensing.",
+        ],
+        "local_first": True,
+        "external_service": None,
+    }
+
+
+def check_disk_space_for_bytes(save_dir: Path, required_bytes: int, min_headroom_bytes: int = 1024 * 1024) -> None:
+    """Verify sufficient free disk space before writing an asset; never deletes existing files."""
+    save_dir.mkdir(parents=True, exist_ok=True)
+    usage = shutil.disk_usage(str(save_dir))
+    if usage.free < required_bytes + min_headroom_bytes:
+        raise OSError(
+            errno.ENOSPC,
+            f"Insufficient disk space in {save_dir}: {usage.free} bytes free, need {required_bytes + min_headroom_bytes} bytes.",
+        )
 
 
 class ImageGenerationEngine:

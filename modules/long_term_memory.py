@@ -1,3 +1,4 @@
+import hashlib
 import json
 import logging
 import threading
@@ -31,6 +32,7 @@ class HybridRAGMemory:
         self._load_bm25()
 
         # Durable SQLite-backed Background Memory Task Queue
+        self._write_lock = threading.RLock()
         self.db_path = config.DATA_DIR / "memory_queue.sqlite"
         self._init_memory_db()
         self.memory_generation_id = self._get_persisted_generation_id()
@@ -48,13 +50,33 @@ class HybridRAGMemory:
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS memory_tasks (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    task_key TEXT UNIQUE,
+                    generation_id INTEGER NOT NULL DEFAULT 0,
                     user_text TEXT NOT NULL,
                     assistant_response TEXT NOT NULL,
                     status TEXT DEFAULT 'pending',
+                    retry_count INTEGER NOT NULL DEFAULT 0,
+                    extracted_count INTEGER NOT NULL DEFAULT 0,
+                    last_error TEXT,
                     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                     completed_at TIMESTAMP
                 )
             """)
+            # Migrate existing memory_tasks tables missing new columns
+            existing_cols = {
+                row[1] for row in conn.execute("PRAGMA table_info(memory_tasks)").fetchall()
+            }
+            migrations = [
+                ("task_key", "ALTER TABLE memory_tasks ADD COLUMN task_key TEXT"),
+                ("generation_id", "ALTER TABLE memory_tasks ADD COLUMN generation_id INTEGER NOT NULL DEFAULT 0"),
+                ("retry_count", "ALTER TABLE memory_tasks ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0"),
+                ("extracted_count", "ALTER TABLE memory_tasks ADD COLUMN extracted_count INTEGER NOT NULL DEFAULT 0"),
+                ("last_error", "ALTER TABLE memory_tasks ADD COLUMN last_error TEXT"),
+            ]
+            for col_name, ddl in migrations:
+                if col_name not in existing_cols:
+                    conn.execute(ddl)
+            conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_memory_tasks_task_key ON memory_tasks(task_key)")
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS memory_metadata (
                     key TEXT PRIMARY KEY,
@@ -98,14 +120,18 @@ class HybridRAGMemory:
         try:
             with sqlite3.connect(str(self.db_path)) as conn:
                 cursor = conn.cursor()
+                cursor.execute(
+                    "UPDATE memory_tasks SET status = 'discarded' WHERE status IN ('pending', 'processing') AND generation_id != ?",
+                    (self.memory_generation_id,),
+                )
                 cursor.execute("""
-                    SELECT id, user_text, assistant_response 
-                    FROM memory_tasks 
-                    WHERE status IN ('pending', 'processing')
-                """)
+                    SELECT id, user_text, assistant_response, generation_id
+                    FROM memory_tasks
+                    WHERE status IN ('pending', 'processing') AND generation_id = ?
+                """, (self.memory_generation_id,))
                 rows = cursor.fetchall()
-                for task_id, u_text, a_text in rows:
-                    self._task_queue.put((task_id, u_text, a_text, self.memory_generation_id))
+                for task_id, u_text, a_text, gen_id in rows:
+                    self._task_queue.put((task_id, u_text, a_text, gen_id))
                 if rows:
                     logging.info(f"Recovered {len(rows)} unfinished durable memory extraction jobs.")
         except Exception as e:
@@ -142,27 +168,45 @@ class HybridRAGMemory:
         else:
             self.bm25_index = None
 
-    def add_fact(self, fact: str, metadata: dict = None):
-        """Store a fact via semantic and keyword memory."""
-        metadata = metadata or {"source": "fact"}
-        doc_id = str(uuid.uuid4())
-        
-        # 1. Semantic (ChromaDB)
-        emb = self.llm.embed(fact)
-        self.facts_col.add(
-            ids=[doc_id],
-            embeddings=[emb],
-            documents=[fact],
-            metadatas=[metadata]
-        )
-        
-        # 2. Keyword (BM25)
-        self.bm25_corpus.append(fact)
-        self.bm25_metadata.append({"text": fact, "source": "fact", "metadata": metadata, "id": doc_id})
-        self._rebuild_bm25()
-        self._save_bm25()
-        
-        logging.info(f"Learned new fact: {fact}")
+    def add_fact(self, fact: str, metadata: dict = None, doc_id: str = None):
+        """Store a fact via semantic and keyword memory under the shared write lock."""
+        with self._write_lock:
+            metadata = metadata or {"source": "fact"}
+            doc_id = doc_id or str(uuid.uuid4())
+
+            # 1. Semantic (ChromaDB) - use upsert when available for idempotency
+            emb = self.llm.embed(fact)
+            if hasattr(self.facts_col, "upsert"):
+                self.facts_col.upsert(
+                    ids=[doc_id],
+                    embeddings=[emb],
+                    documents=[fact],
+                    metadatas=[metadata],
+                )
+            else:
+                self.facts_col.add(
+                    ids=[doc_id],
+                    embeddings=[emb],
+                    documents=[fact],
+                    metadatas=[metadata],
+                )
+
+            # 2. Keyword (BM25) - avoid duplicate entries for identical doc_id
+            existing_idx = next(
+                (i for i, item in enumerate(self.bm25_metadata) if item.get("id") == doc_id),
+                None,
+            )
+            entry = {"text": fact, "source": "fact", "metadata": metadata, "id": doc_id}
+            if existing_idx is not None:
+                self.bm25_corpus[existing_idx] = fact
+                self.bm25_metadata[existing_idx] = entry
+            else:
+                self.bm25_corpus.append(fact)
+                self.bm25_metadata.append(entry)
+            self._rebuild_bm25()
+            self._save_bm25()
+
+            logging.info(f"Learned new fact: {fact}")
 
     def add_conversation_summary(self, summary: str, timestamp: str):
         doc_id = str(uuid.uuid4())
@@ -340,11 +384,18 @@ class HybridRAGMemory:
                     task_id, user_text, assistant_response = task
                     gen_id = self.memory_generation_id
                 
-                # Generation ID check: discard tasks queued prior to clear_all()
-                if gen_id != self.memory_generation_id:
-                    logging.info(f"Discarding memory task {task_id} due to generation mismatch ({gen_id} vs {self.memory_generation_id}).")
-                    self._task_queue.task_done()
-                    continue
+                # Generation ID check under shared write lock
+                with self._write_lock:
+                    if gen_id != self.memory_generation_id:
+                        logging.info(f"Discarding memory task {task_id} due to generation mismatch ({gen_id} vs {self.memory_generation_id}).")
+                        if task_id > 0:
+                            try:
+                                with sqlite3.connect(str(self.db_path)) as conn:
+                                    conn.execute("UPDATE memory_tasks SET status = 'discarded' WHERE id = ?", (task_id,))
+                            except Exception:
+                                pass
+                        self._task_queue.task_done()
+                        continue
 
                 # Mark as processing in DB
                 if task_id > 0:
@@ -358,30 +409,57 @@ class HybridRAGMemory:
                         pass
 
                 success, extracted_facts, err_msg = self._run_extraction(user_text, assistant_response)
-                
-                # Check generation ID again after LLM inference before committing
-                if gen_id != self.memory_generation_id:
-                    logging.info(f"Memory cleared during extraction of task {task_id}; skipping commit.")
-                    self._task_queue.task_done()
-                    continue
 
-                # Atomically commit extracted facts to ChromaDB & BM25 only if generation still matches
-                if success and extracted_facts:
-                    for fact in extracted_facts:
-                        if gen_id == self.memory_generation_id:
-                            self.add_fact(fact)
+                # Atomically check generation ID and commit extracted facts under shared write lock
+                requeue_for_retry = False
+                with self._write_lock:
+                    if gen_id != self.memory_generation_id:
+                        logging.info(f"Memory cleared during extraction of task {task_id}; skipping commit.")
+                        if task_id > 0:
+                            try:
+                                with sqlite3.connect(str(self.db_path)) as conn:
+                                    conn.execute("UPDATE memory_tasks SET status = 'discarded' WHERE id = ?", (task_id,))
+                            except Exception:
+                                pass
+                        self._task_queue.task_done()
+                        continue
 
-                # Mark completed or failed in DB based on actual extraction outcome
-                if task_id > 0:
-                    try:
-                        status_str = 'completed' if success else 'failed'
-                        with sqlite3.connect(str(self.db_path)) as conn:
-                            conn.execute(
-                                "UPDATE memory_tasks SET status = ?, completed_at = CURRENT_TIMESTAMP WHERE id = ?",
-                                (status_str, task_id)
-                            )
-                    except Exception:
-                        pass
+                    if success:
+                        if extracted_facts:
+                            for idx, fact in enumerate(extracted_facts):
+                                deterministic_id = f"task_{task_id}_fact_{idx}" if task_id > 0 else None
+                                self.add_fact(fact, doc_id=deterministic_id)
+                        if task_id > 0:
+                            try:
+                                with sqlite3.connect(str(self.db_path)) as conn:
+                                    conn.execute(
+                                        "UPDATE memory_tasks SET status = 'completed', extracted_count = ?, last_error = NULL, completed_at = CURRENT_TIMESTAMP WHERE id = ?",
+                                        (len(extracted_facts), task_id),
+                                    )
+                            except Exception:
+                                pass
+                    else:
+                        if task_id > 0:
+                            try:
+                                with sqlite3.connect(str(self.db_path)) as conn:
+                                    row = conn.execute("SELECT retry_count FROM memory_tasks WHERE id = ?", (task_id,)).fetchone()
+                                    retries = (row[0] if row else 0) + 1
+                                    if retries <= 2:
+                                        conn.execute(
+                                            "UPDATE memory_tasks SET status = 'pending', retry_count = ?, last_error = ? WHERE id = ?",
+                                            (retries, err_msg, task_id),
+                                        )
+                                        requeue_for_retry = True
+                                    else:
+                                        conn.execute(
+                                            "UPDATE memory_tasks SET status = 'failed', retry_count = ?, last_error = ?, completed_at = CURRENT_TIMESTAMP WHERE id = ?",
+                                            (retries, err_msg, task_id),
+                                        )
+                            except Exception:
+                                pass
+
+                if requeue_for_retry:
+                    self._task_queue.put((task_id, user_text, assistant_response, gen_id))
                 self._task_queue.task_done()
             except Exception as e:
                 logging.error(f"Error in memory queue worker: {e}")
@@ -426,75 +504,91 @@ class HybridRAGMemory:
             logging.warning(f"Fact extraction failed: {e}")
             return False, [], str(e)
 
-    def extract_and_store_facts(self, user_text: str, assistant_response: str):
-        """Persists memory task to SQLite and queues it for sequential worker extraction."""
+    def extract_and_store_facts(self, user_text: str, assistant_response: str, task_key: str = None):
+        """Persists an idempotent memory task to SQLite and queues it for sequential worker extraction."""
         import sqlite3
+        gen_id = self.memory_generation_id
+        if not task_key:
+            raw = f"{gen_id}:{user_text}:{assistant_response}".encode("utf-8")
+            task_key = hashlib.sha256(raw).hexdigest()
+
         task_id = 0
         try:
             with sqlite3.connect(str(self.db_path)) as conn:
-                cursor = conn.cursor()
-                cursor.execute(
-                    "INSERT INTO memory_tasks (user_text, assistant_response, status) VALUES (?, ?, 'pending')",
-                    (user_text, assistant_response)
-                )
-                task_id = cursor.lastrowid
+                existing = conn.execute(
+                    "SELECT id, status FROM memory_tasks WHERE task_key = ?",
+                    (task_key,),
+                ).fetchone()
+                if existing:
+                    if existing[1] == "completed":
+                        return
+                    task_id = existing[0]
+                else:
+                    cursor = conn.cursor()
+                    cursor.execute(
+                        "INSERT INTO memory_tasks (task_key, generation_id, user_text, assistant_response, status, retry_count) VALUES (?, ?, ?, ?, 'pending', 0)",
+                        (task_key, gen_id, user_text, assistant_response),
+                    )
+                    task_id = cursor.lastrowid
         except Exception as e:
             logging.error(f"Failed to persist memory task: {e}")
 
-        self._task_queue.put((task_id, user_text, assistant_response, self.memory_generation_id))
+        self._task_queue.put((task_id, user_text, assistant_response, gen_id))
 
     def delete_fact(self, fact_id: str) -> bool:
         """Deletes a fact atomically from ChromaDB and BM25 index."""
-        deleted = False
-        try:
-            self.facts_col.delete(ids=[fact_id])
-            deleted = True
-        except Exception as e:
-            logging.warning(f"Could not delete fact {fact_id} from Chroma: {e}")
+        with self._write_lock:
+            deleted = False
+            try:
+                self.facts_col.delete(ids=[fact_id])
+                deleted = True
+            except Exception as e:
+                logging.warning(f"Could not delete fact {fact_id} from Chroma: {e}")
 
-        # Synchronously remove from BM25 corpus & metadata
-        self.bm25_metadata = [item for item in self.bm25_metadata if item.get("id") != fact_id]
-        self.bm25_corpus = [item["text"] for item in self.bm25_metadata]
-        self._rebuild_bm25()
-        self._save_bm25()
-        return deleted
+            # Synchronously remove from BM25 corpus & metadata
+            self.bm25_metadata = [item for item in self.bm25_metadata if item.get("id") != fact_id]
+            self.bm25_corpus = [item["text"] for item in self.bm25_metadata]
+            self._rebuild_bm25()
+            self._save_bm25()
+            return deleted
 
     def clear_all(self):
-        # Invalidate existing tasks by incrementing persisted memory_generation_id
-        self.memory_generation_id = self._increment_persisted_generation_id()
-        # Drain in-memory task queue immediately
-        try:
-            while not self._task_queue.empty():
-                try:
-                    self._task_queue.get_nowait()
-                    self._task_queue.task_done()
-                except Exception:
-                    break
-        except Exception:
-            pass
-
-        # We delete by recreating the DB or wiping data
-        try:
-            self.chroma_client.delete_collection("jarvis_facts")
-            self.chroma_client.delete_collection("jarvis_conversations")
-            self.chroma_client.delete_collection("jarvis_documents")
-            self.facts_col = self.chroma_client.create_collection("jarvis_facts")
-            self.convs_col = self.chroma_client.create_collection("jarvis_conversations")
-            self.docs_col = self.chroma_client.create_collection("jarvis_documents")
-            
-            self.bm25_corpus = []
-            self.bm25_metadata = []
-            self.bm25_index = None
-            self._save_bm25()
-
-            # Clear durable memory queue as well
-            import sqlite3
+        with self._write_lock:
+            # Invalidate existing tasks by incrementing persisted memory_generation_id
+            self.memory_generation_id = self._increment_persisted_generation_id()
+            # Drain in-memory task queue immediately
             try:
-                with sqlite3.connect(str(self.db_path)) as conn:
-                    conn.execute("DELETE FROM memory_tasks")
+                while not self._task_queue.empty():
+                    try:
+                        self._task_queue.get_nowait()
+                        self._task_queue.task_done()
+                    except Exception:
+                        break
             except Exception:
                 pass
-            
-            logging.info(f"Memory cleared completely across ChromaDB, BM25, and tasks queue (generation: {self.memory_generation_id}), sir.")
-        except Exception as e:
-            logging.error(f"Error clearing memory: {e}")
+
+            # We delete by recreating the DB or wiping data
+            try:
+                self.chroma_client.delete_collection("jarvis_facts")
+                self.chroma_client.delete_collection("jarvis_conversations")
+                self.chroma_client.delete_collection("jarvis_documents")
+                self.facts_col = self.chroma_client.create_collection("jarvis_facts")
+                self.convs_col = self.chroma_client.create_collection("jarvis_conversations")
+                self.docs_col = self.chroma_client.create_collection("jarvis_documents")
+
+                self.bm25_corpus = []
+                self.bm25_metadata = []
+                self.bm25_index = None
+                self._save_bm25()
+
+                # Clear durable memory queue as well
+                import sqlite3
+                try:
+                    with sqlite3.connect(str(self.db_path)) as conn:
+                        conn.execute("DELETE FROM memory_tasks")
+                except Exception:
+                    pass
+
+                logging.info(f"Memory cleared completely across ChromaDB, BM25, and tasks queue (generation: {self.memory_generation_id}), sir.")
+            except Exception as e:
+                logging.error(f"Error clearing memory: {e}")

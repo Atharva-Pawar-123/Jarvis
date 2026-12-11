@@ -119,3 +119,102 @@ def test_memory_rest_endpoints(tmp_path):
 
     # Cleanup dependency override
     app.dependency_overrides.clear()
+
+
+def test_memory_clear_all_during_active_extraction_blocks_stale_facts(tmp_path):
+    """RB-03: clear_all() during active fact extraction cannot re-introduce stale facts."""
+    import threading
+    import time
+    import config
+    from unittest.mock import MagicMock, patch
+    from modules.long_term_memory import HybridRAGMemory
+
+    chroma_dir = tmp_path / "chroma"
+    chroma_dir.mkdir(parents=True, exist_ok=True)
+    bm25_file = tmp_path / "bm25.json"
+
+    extraction_started = threading.Event()
+    allow_extraction_finish = threading.Event()
+
+    mock_llm = MagicMock()
+    mock_llm.FAST_MODEL = "fast"
+    mock_llm.embed.return_value = [0.1, 0.2, 0.3]
+
+    def slow_extract(*args, **kwargs):
+        extraction_started.set()
+        allow_extraction_finish.wait(timeout=3.0)
+        return '["Stale user preference from before clear"]'
+
+    mock_llm._generate_blocking.side_effect = slow_extract
+
+    with patch.object(config, "DATA_DIR", tmp_path), \
+         patch.object(config, "CHROMA_DIR", chroma_dir), \
+         patch.object(config, "BM25_CORPUS", bm25_file):
+        mem = HybridRAGMemory(mock_llm)
+        mem.extract_and_store_facts("I like coffee", "Noted, sir.")
+        assert extraction_started.wait(timeout=3.0)
+
+        # Wipe memory while extraction LLM call is in-flight
+        mem.clear_all()
+        allow_extraction_finish.set()
+        mem._task_queue.join()
+
+        assert mem.bm25_corpus == []
+        assert mem.facts_col.count() == 0
+        mem._task_queue.put(None)
+
+
+def test_memory_restart_recovers_pending_tasks_without_duplication(tmp_path):
+    """RB-04: Restart with queued memory_tasks recovers and completes without duplicating facts."""
+    import sqlite3
+    import config
+    from unittest.mock import MagicMock, patch
+    from modules.long_term_memory import HybridRAGMemory
+
+    chroma_dir = tmp_path / "chroma"
+    chroma_dir.mkdir(parents=True, exist_ok=True)
+    bm25_file = tmp_path / "bm25.json"
+
+    # Pre-populate SQLite with a pending task from a prior interrupted session
+    db_path = tmp_path / "memory_queue.sqlite"
+    with sqlite3.connect(str(db_path)) as conn:
+        conn.execute("""
+            CREATE TABLE memory_tasks (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                task_key TEXT UNIQUE,
+                generation_id INTEGER NOT NULL DEFAULT 0,
+                user_text TEXT NOT NULL,
+                assistant_response TEXT NOT NULL,
+                status TEXT DEFAULT 'pending',
+                retry_count INTEGER NOT NULL DEFAULT 0,
+                extracted_count INTEGER NOT NULL DEFAULT 0,
+                last_error TEXT,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                completed_at TIMESTAMP
+            )
+        """)
+        conn.execute(
+            "INSERT INTO memory_tasks (task_key, generation_id, user_text, assistant_response, status) VALUES (?, 0, ?, ?, 'pending')",
+            ("key-restart-1", "My favorite editor is Neovim", "Understood, sir."),
+        )
+
+    mock_llm = MagicMock()
+    mock_llm.FAST_MODEL = "fast"
+    mock_llm.embed.return_value = [0.4, 0.5, 0.6]
+    mock_llm._generate_blocking.return_value = '["User prefers Neovim editor"]'
+
+    with patch.object(config, "DATA_DIR", tmp_path), \
+         patch.object(config, "CHROMA_DIR", chroma_dir), \
+         patch.object(config, "BM25_CORPUS", bm25_file):
+        mem = HybridRAGMemory(mock_llm)
+        mem._task_queue.join()
+
+        assert len(mem.bm25_corpus) == 1
+        assert mem.facts_col.count() == 1
+
+        # Re-submitting same idempotent task_key must not duplicate facts
+        mem.extract_and_store_facts("My favorite editor is Neovim", "Understood, sir.", task_key="key-restart-1")
+        mem._task_queue.join()
+        assert len(mem.bm25_corpus) == 1
+        assert mem.facts_col.count() == 1
+        mem._task_queue.put(None)

@@ -9,9 +9,10 @@ import hashlib
 import logging
 import secrets
 import sqlite3
+import threading
 import time
 from pathlib import Path
-from typing import Optional, List
+from typing import Optional, List, Dict, Any
 import config
 
 logger = logging.getLogger(__name__)
@@ -28,8 +29,46 @@ class APIKeyManager:
         DB_PATH.parent.mkdir(parents=True, exist_ok=True)
         self.conn = sqlite3.connect(str(DB_PATH), check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
+        self._ws_tickets_lock = threading.Lock()
+        self._ws_tickets: Dict[str, Dict[str, Any]] = {}
         self._init_tables()
         logger.info("APIKeyManager initialized (SQLite).")
+
+    def issue_ws_ticket(
+        self,
+        caller_identity: Dict[str, Any],
+        session_id: Optional[str] = None,
+        ttl_seconds: int = 60,
+    ) -> str:
+        """Issue a short-lived, single-use, session-bound WebSocket authentication ticket."""
+        ticket = f"wst_{secrets.token_urlsafe(32)}"
+        now = time.time()
+        with self._ws_tickets_lock:
+            # Prune expired tickets
+            expired = [k for k, v in self._ws_tickets.items() if v["expires_at"] < now]
+            for k in expired:
+                self._ws_tickets.pop(k, None)
+            self._ws_tickets[ticket] = {
+                "caller_identity": dict(caller_identity),
+                "session_id": session_id,
+                "expires_at": now + max(1, int(ttl_seconds)),
+            }
+        return ticket
+
+    def consume_ws_ticket(self, ticket: str, session_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
+        """Atomically consume a single-use WebSocket ticket; returns caller_identity or None."""
+        if not ticket:
+            return None
+        with self._ws_tickets_lock:
+            entry = self._ws_tickets.pop(ticket, None)
+        if not entry:
+            return None
+        if entry["expires_at"] < time.time():
+            return None
+        bound_session = entry.get("session_id")
+        if bound_session is not None and session_id != bound_session:
+            return None
+        return entry["caller_identity"]
 
     def _init_tables(self):
         self.conn.execute("""

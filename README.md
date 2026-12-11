@@ -1,14 +1,14 @@
 # J.A.R.V.I.S. (Just A Rather Very Intelligent System) 🤖✨
-### Fully Local, Autonomous, 100% Offline AI Assistant for Personal Hardware (V3.2 Stable)
+### Local-First Offline-Core AI Assistant with Optional Network Capabilities (V3.2.1)
 
 ---
 
 ## 📌 Project Overview
 
-**JARVIS** is an autonomous, fully local, multimodal AI desktop assistant modeled after the iconic Iron Man persona (voiced in the calm, witty, and precise British cadence of Paul Bettany). Engineered specifically for local personal hardware (optimized for NVIDIA RTX 3050 6GB VRAM, 16GB RAM, Windows 10/11), JARVIS operates **completely offline with zero cloud API subscriptions, zero recurring costs, and total data privacy**.
+**JARVIS** is an autonomous, local-first, multimodal AI desktop assistant modeled after the iconic Iron Man persona (voiced in the calm, witty, and precise British cadence of Paul Bettany). Engineered specifically for local personal hardware (optimized for NVIDIA RTX 3050 6GB VRAM, 16GB RAM, Windows 10/11), JARVIS runs its core reasoning, speech, vision, and media generation locally with optional network capabilities (web search, research citations, and external integrations).
 
-With the rollout of the **V3.2 Production Hardening & Stabilization Release** (remediating all comprehensive engineering audit findings):
-- **Central GPU Lease Coordination & Queuing**: Full exclusive VRAM lock (`acquire_gpu_lease("forge")`) across local SD generation, inpainting/img2img, ESRGAN upscaling, neural segmentation, and SVD/FastVideo motion video queues, completely preventing CUDA OOM thrashing on 6GB VRAM GPUs.
+With the rollout of the **V3.2.1 Production Hardening & Stabilization Release** (remediating all comprehensive engineering audit findings):
+- **Central GPU Lease Coordination & Queuing**: Full exclusive VRAM lock (`acquire_gpu_lease("forge")`) across local SD generation, inpainting/img2img, ESRGAN upscaling, neural segmentation, and Motion Effects Studio (keyframe camera motion synthesis, distinct from future neural Generative Video Studio), completely preventing CUDA OOM thrashing on 6GB VRAM GPUs.
 - **ControlNet Preprocessor Defensive Guarding**: Injected explicit positive dimensions (`processor_res: 512, threshold_a: 64, threshold_b: 64`) and null-guards in Forge's `controlnet.py` eliminating `AttributeError: 'NoneType' object has no attribute 'slider_resolution'`.
 - **Scoped API Key Enforcement**: Route-level declarative scope checks (`require_scope("chat" | "media" | "tools" | "admin")`) preventing low-privilege API keys from invoking arbitrary system shell commands or media pipelines.
 - **SSRF Prevention with DNS Resolution**: Upgraded network and browser tooling with `socket.getaddrinfo()` to block loopback, link-local, and private subnets against DNS-rebinding attacks.
@@ -52,7 +52,7 @@ With the rollout of the **V3.2 Production Hardening & Stabilization Release** (r
 | COGNITIVE CORE  |          |   SENSORY ENGINE  |          | SECURITY & TOOLS |
 | (Local Ollama)  |          |   (Audio & Vision)|          | (Sandbox & Skills)
 | - qwen2.5:7b    |          | - faster-whisper  |          | - Permission Gate|
-| - qwen2.5:1.5b  |          | - Piper TTS (alan)|          | - Hardened Sandbox
+| - qwen2.5:1.5b  |          | - Piper TTS (alan)|          | - Restricted Subprocess
 | - nomic-embed   |          | - OpenWakeWord    |          | - Win32 UI & Web |
 | - llava:7b      |          | - SD WebUI Forge  |          | - Dynamic Skills |
 +─────────────────+          +───────────────────+          +──────────────────+

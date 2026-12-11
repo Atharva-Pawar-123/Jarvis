@@ -48,7 +48,7 @@ class ImageStudioDB:
                 CREATE TABLE IF NOT EXISTS visual_assets (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     session_id TEXT,
-                    asset_type TEXT NOT NULL, -- 'generated', 'uploaded', 'edited'
+                    asset_type TEXT NOT NULL, -- 'generated', 'uploaded', 'edited', 'reference', 'mask'
                     filepath TEXT NOT NULL,
                     prompt TEXT DEFAULT '',
                     negative_prompt TEXT DEFAULT '',
@@ -62,6 +62,20 @@ class ImageStudioDB:
                     created_at TEXT NOT NULL,
                     FOREIGN KEY (session_id) REFERENCES visual_sessions (session_id) ON DELETE SET NULL,
                     FOREIGN KEY (parent_asset_id) REFERENCES visual_assets (id) ON DELETE SET NULL
+                )
+            """)
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS media_jobs (
+                    job_id TEXT PRIMARY KEY,
+                    job_type TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'queued',
+                    priority INTEGER NOT NULL DEFAULT 0,
+                    progress REAL NOT NULL DEFAULT 0.0,
+                    metadata TEXT DEFAULT '{}',
+                    result_asset_id INTEGER DEFAULT NULL,
+                    error TEXT DEFAULT NULL,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
                 )
             """)
             conn.commit()
@@ -122,11 +136,24 @@ class ImageStudioDB:
             return sess
 
     def update_session_workspace_state(self, session_id: str, state_dict: Dict[str, Any]) -> bool:
-        """Persists current workspace parameters (selected model, prompts, denoise, steps, etc.)"""
+        """Persists workspace parameters by merging with existing state so omitted fields are preserved."""
         import json
-        state_str = json.dumps(state_dict)
         now = datetime.datetime.now().isoformat()
         with self._get_connection() as conn:
+            row = conn.execute(
+                "SELECT workspace_state FROM visual_sessions WHERE session_id = ?",
+                (session_id,),
+            ).fetchone()
+            existing: Dict[str, Any] = {}
+            if row and row["workspace_state"]:
+                try:
+                    parsed = json.loads(row["workspace_state"])
+                    if isinstance(parsed, dict):
+                        existing = parsed
+                except Exception:
+                    existing = {}
+            merged = {**existing, **(state_dict or {})}
+            state_str = json.dumps(merged)
             conn.execute("""
                 UPDATE visual_sessions 
                 SET workspace_state = ?, updated_at = ?
@@ -134,6 +161,121 @@ class ImageStudioDB:
             """, (state_str, now, session_id))
             conn.commit()
             return True
+
+    def enqueue_media_job(
+        self,
+        job_id: str,
+        job_type: str,
+        metadata: Optional[Dict[str, Any]] = None,
+        status: str = "queued",
+        priority: int = 0,
+    ) -> Dict[str, Any]:
+        import json
+        now = datetime.datetime.now().isoformat()
+        meta_str = json.dumps(metadata or {})
+        with self._get_connection() as conn:
+            conn.execute(
+                """INSERT OR REPLACE INTO media_jobs
+                   (job_id, job_type, status, priority, progress, metadata, error, created_at, updated_at)
+                   VALUES (?, ?, ?, ?, 0.0, ?, NULL, COALESCE((SELECT created_at FROM media_jobs WHERE job_id = ?), ?), ?)""",
+                (job_id, job_type, status, int(priority), meta_str, job_id, now, now),
+            )
+            conn.commit()
+        return {
+            "id": job_id,
+            "job_id": job_id,
+            "type": job_type,
+            "status": status,
+            "priority": int(priority),
+            "progress": 0.0,
+            "metadata": metadata or {},
+            "error": None,
+            "created_at": now,
+            "updated_at": now,
+        }
+
+    def update_media_job(
+        self,
+        job_id: str,
+        status: Optional[str] = None,
+        progress: Optional[float] = None,
+        error: Optional[str] = None,
+        result_asset_id: Optional[int] = None,
+    ) -> bool:
+        now = datetime.datetime.now().isoformat()
+        with self._get_connection() as conn:
+            row = conn.execute("SELECT * FROM media_jobs WHERE job_id = ?", (job_id,)).fetchone()
+            if not row:
+                return False
+            new_status = status if status is not None else row["status"]
+            new_progress = float(progress) if progress is not None else row["progress"]
+            new_error = error if error is not None else row["error"]
+            new_asset = result_asset_id if result_asset_id is not None else row["result_asset_id"]
+            conn.execute(
+                """UPDATE media_jobs
+                   SET status = ?, progress = ?, error = ?, result_asset_id = ?, updated_at = ?
+                   WHERE job_id = ?""",
+                (new_status, new_progress, new_error, new_asset, now, job_id),
+            )
+            conn.commit()
+            return True
+
+    def get_media_job(self, job_id: str) -> Optional[Dict[str, Any]]:
+        import json
+        with self._get_connection() as conn:
+            row = conn.execute("SELECT * FROM media_jobs WHERE job_id = ?", (job_id,)).fetchone()
+            if not row:
+                return None
+            d = dict(row)
+            d["id"] = d["job_id"]
+            d["type"] = d["job_type"]
+            try:
+                d["metadata"] = json.loads(d.get("metadata") or "{}")
+            except Exception:
+                d["metadata"] = {}
+            return d
+
+    def list_media_jobs(self, limit: int = 50) -> List[Dict[str, Any]]:
+        import json
+        with self._get_connection() as conn:
+            rows = conn.execute(
+                "SELECT * FROM media_jobs ORDER BY priority DESC, created_at ASC LIMIT ?",
+                (limit,),
+            ).fetchall()
+            out = []
+            for r in rows:
+                d = dict(r)
+                d["id"] = d["job_id"]
+                d["type"] = d["job_type"]
+                try:
+                    d["metadata"] = json.loads(d.get("metadata") or "{}")
+                except Exception:
+                    d["metadata"] = {}
+                out.append(d)
+            return out
+
+    def recover_pending_media_jobs(self) -> List[Dict[str, Any]]:
+        """Recover queued/running/paused media jobs persisted before a restart."""
+        import json
+        with self._get_connection() as conn:
+            rows = conn.execute(
+                "SELECT * FROM media_jobs WHERE status IN ('queued', 'running', 'paused') ORDER BY priority DESC, created_at ASC"
+            ).fetchall()
+            out = []
+            for r in rows:
+                d = dict(r)
+                d["id"] = d["job_id"]
+                d["type"] = d["job_type"]
+                if d["status"] == "running":
+                    d["status"] = "queued"
+                    conn.execute("UPDATE media_jobs SET status = 'queued' WHERE job_id = ?", (d["job_id"],))
+                try:
+                    d["metadata"] = json.loads(d.get("metadata") or "{}")
+                except Exception:
+                    d["metadata"] = {}
+                out.append(d)
+            conn.commit()
+            return out
 
     def delete_session(self, session_id: str, delete_files: bool = True) -> bool:
         with self._get_connection() as conn:

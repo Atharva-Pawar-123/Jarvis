@@ -46,7 +46,9 @@ class UnifiedAgentOrchestrator:
         conversation_history: List[Dict[str, str]],
         step_callback: Optional[Callable[[str], Any]] = None,
         session_id: Optional[str] = None,
-        cancellation_token: Optional[asyncio.Event] = None
+        cancellation_token: Optional[asyncio.Event] = None,
+        caller_identity: Optional[Dict[str, Any]] = None,
+        granted_scopes: Optional[List[str]] = None,
     ) -> str:
         """
         Executes an autonomous goal-driven reasoning loop.
@@ -108,6 +110,14 @@ class UnifiedAgentOrchestrator:
         messages.append({"role": "user", "content": query})
 
         executed_actions: set[str] = set()
+        executed_action_records: Dict[str, Dict[str, Any]] = {}
+
+        def _call_llm(msgs):
+            import inspect
+            sig = inspect.signature(self.llm.generate)
+            if cancellation_token is not None and "cancellation_token" in sig.parameters:
+                return self.llm.generate(msgs, False, cancellation_token=cancellation_token)
+            return self.llm.generate(msgs, False)
 
         for step in range(self.max_steps):
             if cancellation_token and cancellation_token.is_set():
@@ -132,7 +142,12 @@ class UnifiedAgentOrchestrator:
                 except Exception:
                     pass
 
-            response = await asyncio.to_thread(self.llm.generate, messages, False)
+            try:
+                response = await asyncio.to_thread(_call_llm, messages)
+            except Exception as llm_exc:
+                if cancellation_token and cancellation_token.is_set():
+                    return "Task execution was cancelled."
+                raise llm_exc
             response_clean = response.strip()
 
             # Check if model returned a JSON action
@@ -201,15 +216,24 @@ class UnifiedAgentOrchestrator:
                     if m:
                         return m.group(1).replace("\\'", "'").replace('\\"', '"')
 
-            # Prevent duplicate calls in the same loop
-            action_key = f"{action}:{json.dumps(action_input, sort_keys=True)}"
-            if action_key in executed_actions:
-                messages.append({
-                    "role": "user",
-                    "content": f"Observation: Duplicate action '{action}' skipped. Please proceed to final answer."
-                })
-                continue
+            # Progress/idempotency-aware duplicate detection
+            idem_key = action_input.get("idempotency_key") if isinstance(action_input, dict) else None
+            action_key = f"{action}:{idem_key or json.dumps(action_input, sort_keys=True)}"
+            prev_rec = executed_action_records.get(action_key)
+            if prev_rec is not None:
+                # Skip if previous execution succeeded (no redundant repeat) or retry budget exhausted
+                if prev_rec["last_success"] or prev_rec["attempts"] >= 2:
+                    messages.append({
+                        "role": "user",
+                        "content": f"Observation: Duplicate action '{action}' skipped (already {prev_rec['last_status']}). Please proceed to final answer."
+                    })
+                    continue
             executed_actions.add(action_key)
+            executed_action_records[action_key] = {
+                "attempts": (prev_rec["attempts"] + 1) if prev_rec else 1,
+                "last_success": False,
+                "last_status": "running",
+            }
 
             # Emit structured event: tool_selected
             if step_callback:
@@ -266,8 +290,29 @@ class UnifiedAgentOrchestrator:
 
                 # Execute tool via registry
                 exec_start = asyncio.get_event_loop().time()
-                exec_res: ToolExecutionResult = await asyncio.to_thread(self.tools.execute, action, action_input)
+                exec_kwargs: Dict[str, Any] = {}
+                if granted_scopes is not None or caller_identity is not None:
+                    exec_kwargs["granted_scopes"] = granted_scopes
+                    exec_kwargs["caller_identity"] = caller_identity
+                if cancellation_token is not None:
+                    exec_kwargs["cancellation_token"] = cancellation_token
+                if exec_kwargs:
+                    exec_res: ToolExecutionResult = await asyncio.to_thread(
+                        self.tools.execute,
+                        action,
+                        action_input,
+                        **exec_kwargs,
+                    )
+                else:
+                    exec_res: ToolExecutionResult = await asyncio.to_thread(self.tools.execute, action, action_input)
                 exec_duration_ms = int((asyncio.get_event_loop().time() - exec_start) * 1000)
+
+                exec_status = getattr(exec_res, "status", "completed" if exec_res.success else "failed")
+                executed_action_records[action_key]["last_success"] = bool(exec_res.success)
+                executed_action_records[action_key]["last_status"] = exec_status
+
+                if exec_status == "cancelled":
+                    return "Task execution was cancelled."
 
                 if exec_res.success:
                     observation = exec_res.result
